@@ -30,13 +30,13 @@ def _resolve_delta_db_path() -> Path | None:
 
 
 def _build_overlay_client(base_client: KiwixClient) -> Any:
-    delta_db = _resolve_delta_db_path()
-    if delta_db is None:
-        return base_client
     try:
+        delta_db = _resolve_delta_db_path()
+        if delta_db is None:
+            return base_client
         from kiwix_delta import DeltaStore, OverlayClient
 
-        return OverlayClient(DeltaStore(delta_db), base_client)
+        return OverlayClient(DeltaStore(delta_db, read_only=True), base_client)
     except Exception:
         return base_client
 
@@ -120,7 +120,7 @@ async def search_kiwix(query: str, library: str = "all", limit: int = 8) -> str:
     Returns:
         JSON list of matching entries with library, title, path, snippet, origin, and fetched_at.
     """
-    results = await _client.search_kiwix(query=query, library=library, limit=limit)
+    results = await _client.search_kiwix(query=query, library=library, limit=max(1, min(limit, 25)))
     return json.dumps(
         [
             {
@@ -176,7 +176,7 @@ async def search_wikipedia(query: str, limit: int = 8) -> str:
     Returns:
         JSON list of matching articles with title, path, snippet, library, origin, and fetched_at.
     """
-    results = await _client.search_wikipedia(query=query, limit=limit)
+    results = await _client.search_wikipedia(query=query, limit=max(1, min(limit, 25)))
     return json.dumps(
         [
             {

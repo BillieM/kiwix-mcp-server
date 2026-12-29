@@ -610,6 +610,8 @@ class KiwixClient:
         max_chars: int = 12000,
     ) -> dict[str, object]:
         raw = title_or_path.strip()
+        if raw.startswith("/delta/"):
+            raise LookupError("Local delta document missing or unavailable")
         if not raw:
             raise ValueError("title_or_path must not be empty")
         max_chars = max(500, min(int(max_chars), 50000))
