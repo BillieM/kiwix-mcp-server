@@ -36,6 +36,10 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         )
         zim = SearchResult("Old manual", "/content/ifixit_2026-08/A", "old", "ifixit_2026-08")
         with patch.object(server, "_client", overlay), patch.object(base, "search_kiwix", AsyncMock(return_value=[zim])):
+            if hasattr(overlay, "list_delta_libraries"):
+                with patch.object(server._base_client, "list_libraries", AsyncMock(return_value=[])):
+                    local, = json.loads(await server.list_libraries())
+                    self.assertEqual((local["book_id"], local["count"]), ("local", 1))
             hits = json.loads(await server.search_kiwix("manual"))
             self.assertEqual([h["origin"] for h in hits], ["delta", "zim"])
             self.assertEqual(hits[1]["fetched_at"], "2026-08")
@@ -53,3 +57,39 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(server._base_client, "list_libraries", AsyncMock(return_value=books)):
             self.assertEqual([b["book_id"] for b in json.loads(await server.list_libraries())],
                              ["wikipedia_en", "gutenberg"])
+
+    def test_invalid_overlay_home(self):
+        base = KiwixClient()
+        with patch.dict(os.environ, KIWIX_DELTA_DB="~nonexistentkiwixuser/db"):
+            self.assertIs(server._build_overlay_client(base), base)
+
+    def test_section_header_budget(self):
+        rendered = server._format_article({
+            "title": "Title", "path": "Path", "url": "URL", "content": "Body",
+            "available_sections": ["x" * 1000] * 100,
+        })
+        self.assertLessEqual(len(rendered.split("Available sections: ")[1].splitlines()[0]), 500)
+        self.assertTrue(rendered.endswith("…\n\nBody"))
+
+    async def test_overlay_limits(self):
+        for search in (server.search_kiwix, server.search_wikipedia):
+            for requested, expected in ((30, 25), (0, 1), (10, 10)):
+                with patch.object(server, "_client") as overlay:
+                    method = AsyncMock(return_value=[])
+                    setattr(overlay, search.__name__, method)
+                    await search("manual", limit=requested)
+                    self.assertEqual(method.await_args.kwargs["limit"], expected)
+
+    async def test_delta_library_listing(self):
+        books = [KiwixBook("zim", "/content/zim", "Original")]
+        records = [{"id": name, "name": name, "count": 2, "source": "delta"} for name in ("zim", "local")]
+        with patch.object(server._base_client, "list_libraries", AsyncMock(return_value=books)):
+            with patch.object(server, "_client", object()):
+                self.assertEqual(len(json.loads(await server.list_libraries())), 1)
+            with patch.object(server, "_client") as overlay:
+                overlay.list_delta_libraries.return_value = records
+                rows = json.loads(await server.list_libraries())
+                self.assertEqual([row["book_id"] for row in rows], ["zim", "local"])
+                self.assertEqual(rows[0]["title"], "Original")
+                self.assertEqual(rows[1]["content_prefix"], "/delta/local")
+                self.assertEqual(rows[1]["count"], 2)

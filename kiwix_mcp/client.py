@@ -7,10 +7,10 @@ import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from itertools import zip_longest
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 import httpx
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT = 30.0
@@ -123,6 +123,31 @@ def _book_id_from_path(path: str) -> str:
     return ""
 
 
+def _validate_path_text(value: str, *, allow_raw_delims: bool = False) -> None:
+    # Check before URL parsers strip controls or collapse traversal segments.
+    # Raw '?'/'#' are rejected on URL paths and redirect headers, while encoded
+    # delimiters (%23, %3F) inside real article titles (e.g. C#, What?) are allowed.
+    for depth in range(5):
+        bad_pattern = r"[\\\x00-\x1f\x7f-\x9f]" if (depth > 0 or allow_raw_delims) else r"[?#\\\x00-\x1f\x7f-\x9f]"
+        if re.search(bad_pattern, value) or any(
+            part in (".", "..") for part in value.split("/")
+        ):
+            raise ValueError("Unsafe Kiwix path")
+        decoded = unquote(value)
+        if decoded == value:
+            return
+        value = decoded
+    raise ValueError("Too many layers of URL encoding")
+
+
+def _content_path(path: str) -> str:
+    _validate_path_text(path)
+    book = _book_id_from_path(path)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", book) or ".." in book or not path.startswith(f"/content/{book}/"):
+        raise ValueError("Expected /content/<book_id>/<article>")
+    return path
+
+
 def _clean_ws(text: str) -> str:
     return re.sub(r"[ \t\r\f\v]+", " ", text).strip()
 
@@ -170,7 +195,7 @@ class KiwixClient:
         return httpx.AsyncClient(
             base_url=self.base_url,
             timeout=self.timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "kiwix-mcp/0.1"},
         )
 
@@ -184,7 +209,32 @@ class KiwixClient:
             last = index == len(urls) - 1
             timeout = self.timeout if last and not archive else min(3.0, self.timeout)
             try:
-                response = await http.get(base + path, params=params, timeout=timeout)
+                if path not in ("/catalog/v2/entries", "/search", "/suggest"):
+                    _content_path(path)
+                response = await http.get(base + path, params=params, timeout=timeout, follow_redirects=False)
+                origin = httpx.URL(base)
+                for hop in range(6):
+                    request = response.next_request
+                    if request is None:
+                        break
+                    if hop == 5:
+                        raise httpx.TooManyRedirects("Too many Kiwix redirects", request=request)
+                    target = request.url
+                    if (target.scheme, target.netloc) != (origin.scheme, origin.netloc) or target.userinfo:
+                        raise ValueError("Cross-origin Kiwix redirect")
+                    # Check the original Location as well as HTTPX's resolved URL.
+                    location = response.headers["location"]
+                    if path.startswith("/content/"):
+                        _validate_path_text(location)
+                        prefix = origin.path.rstrip("/")
+                        if not target.path.startswith(prefix + "/"):
+                            raise ValueError("Redirect outside Kiwix base path")
+                        _content_path(target.path[len(prefix):])
+                    else:
+                        _validate_path_text(location.split("?", 1)[0])
+                        if target.path != response.request.url.path:
+                            raise ValueError("Unexpected Kiwix endpoint redirect")
+                    response = await http.send(request, follow_redirects=False)
             except httpx.TransportError:
                 if last:
                     raise
@@ -315,10 +365,12 @@ class KiwixClient:
 
     @staticmethod
     def _pick_wikipedia_book(books: list[KiwixBook]) -> KiwixBook:
-        for b in books:
-            if "wikipedia_en" in b.book_id.lower() or "wikipedia" in b.book_id.lower():
-                return b
-        return books[0]
+        for family in ("wikipedia_en", "wikipedia"):
+            for book in books:
+                name = book.book_id.lower()
+                if name == family or name.startswith(family + "_"):
+                    return book
+        raise LookupError("No Wikipedia book found in the Kiwix catalog. Specify a library or KIWIX_BOOK.")
 
     async def search_kiwix(self, query: str, library: str = "all", limit: int = 8) -> list[SearchResult]:
         query = query.strip()
@@ -530,12 +582,18 @@ class KiwixClient:
         max_chars: int = 12000,
     ) -> dict[str, object]:
         raw = title_or_path.strip()
+        is_url_or_path = raw.lower().startswith(("http://", "https://")) or raw.startswith("/")
+        _validate_path_text(title_or_path, allow_raw_delims=not is_url_or_path)
+        if raw.lower().startswith(("http://", "https://")):
+            raw = _content_path(urlsplit(raw).path)
+        elif raw.startswith("/") and not raw.startswith("/A/"):
+            raw = _content_path(raw)
         if not raw:
             raise ValueError("title_or_path must not be empty")
-        max_chars = max(500, min(int(max_chars), 50000))
+        max_chars = max(0, min(int(max_chars), 50000))
 
         async with self._http() as http:
-            path_book_id = _book_id_from_path(urlparse(raw).path if raw.startswith(("http://", "https://")) else raw)
+            path_book_id = _book_id_from_path(raw)
             if path_book_id:
                 book = KiwixBook(book_id=path_book_id, content_prefix=f"/content/{path_book_id}", title=path_book_id)
             elif library and library.strip():
@@ -545,7 +603,11 @@ class KiwixClient:
 
             # A pasted path or KIWIX_BOOK override may bypass resolve_book.
             if self.archive_url and (path_book_id or self.book_override):
-                await self.list_libraries(http)
+                try:
+                    await self.list_libraries(http)
+                except (httpx.HTTPError, ET.ParseError, RuntimeError):
+                    # Direct content can still be served during a catalog outage.
+                    pass
             archive = book.book_id in self._archive_books
             candidates = self._candidate_paths(raw, book.content_prefix)
             resp: httpx.Response | None = None
@@ -601,12 +663,13 @@ class KiwixClient:
 
     @staticmethod
     def _candidate_paths(raw: str, content_prefix: str) -> list[str]:
-        if raw.startswith("http://") or raw.startswith("https://"):
-            p = urlparse(raw).path
-            if p:
-                return [p]
-        if raw.startswith("/content/"):
-            return [raw]
+        is_url_or_path = raw.lower().startswith(("http://", "https://")) or raw.startswith("/") or raw.startswith("A/")
+        _validate_path_text(raw, allow_raw_delims=not is_url_or_path)
+        if raw.lower().startswith(("http://", "https://")):
+            return [_content_path(urlsplit(raw).path)]
+        if raw.startswith("/") and not raw.startswith("/A/"):
+            return [_content_path(raw)]
+        _content_path(content_prefix + "/")
         stripped = raw.lstrip("/")
         if stripped.startswith("A/"):
             return [f"{content_prefix}/{stripped}", f"{content_prefix}/{stripped[2:]}"]
@@ -639,6 +702,9 @@ class KiwixClient:
             "script",
             "style",
             "noscript",
+            "nav",
+            "template",
+            "[hidden]",
             "iframe",
             "svg",
             ".navbox",
@@ -704,27 +770,15 @@ class KiwixClient:
             nonlocal current_section
             for child in container.children:
                 if isinstance(child, NavigableString):
+                    if not isinstance(child, Comment) and (txt := _clean_ws(str(child))):
+                        blocks.append((current_section, txt))
                     continue
                 if not isinstance(child, Tag):
                     continue
                 name = child.name.lower()
                 classes = set(child.get("class") or [])
 
-                # Modern MediaWiki / Parsoid wraps sections in <section data-mw-section-id=...>
-                if name == "section":
-                    walk_container(child)
-                    continue
-
-                # Skip empty/hidden utility divs, descend into wrapper divs
-                if name in {"div", "main", "article"}:
-                    if "infobox" in classes or "wikitable" in classes:
-                        t = child.find("table")
-                        if t:
-                            txt = format_infobox(t) if "infobox" in classes else format_table(t)
-                            if txt:
-                                blocks.append((current_section, txt))
-                        continue
-                    walk_container(child)
+                if name in {"h1", "head"}:
                     continue
 
                 if name in {"h2", "h3", "h4", "h5", "h6"}:
@@ -741,7 +795,7 @@ class KiwixClient:
                     continue
 
                 if name == "table":
-                    if "infobox" in classes or any("infobox" in c for c in classes):
+                    if any("infobox" in c for c in classes) or child.find_parent(class_="infobox"):
                         txt = format_infobox(child)
                     else:
                         txt = format_table(child)
@@ -783,11 +837,12 @@ class KiwixClient:
                         blocks.append((current_section, f"```\n{txt}\n```"))
                     continue
 
+                start = len(blocks)
+                walk_container(child)
                 if name == "blockquote":
-                    txt = _clean_ws(child.get_text(" "))
-                    if txt:
-                        blocks.append((current_section, f"> {txt}"))
-                    continue
+                    for index in range(start, len(blocks)):
+                        ancestors, text = blocks[index]
+                        blocks[index] = (ancestors, "> " + text.replace("\n", "\n> "))
 
         walk_container(root)
 
@@ -796,13 +851,9 @@ class KiwixClient:
             filtered = [txt for ancestors, txt in blocks if any(needle in h.lower() for h in ancestors)]
             if not filtered:
                 available = ", ".join(sections_list[:25]) or "none"
-                return {
-                    "title": title,
-                    "content": f"Section matching {section!r} not found. Available sections: {available}",
-                    "sections": sections_list,
-                    "truncated": False,
-                }
-            text_parts = [f"# {title}" if title else "", *filtered]
+                text_parts = [f"Section matching {section!r} not found. Available sections: {available}"]
+            else:
+                text_parts = [f"# {title}" if title else "", *filtered]
         else:
             text_parts = [f"# {title}" if title else "", *(txt for _, txt in blocks)]
 
@@ -810,12 +861,12 @@ class KiwixClient:
         truncated = False
         if len(full_text) > max_chars:
             truncated = True
-            cut = full_text[:max_chars].rsplit("\n", 1)[0]
-            if len(cut) < max_chars * 0.7:
-                cut = full_text[:max_chars]
-            full_text = cut.rstrip() + "\n\n...[truncated]"
-            if sections_list:
-                full_text += "\nAvailable sections: " + ", ".join(sections_list[:30])
+            suffix = "\n\n...[truncated]"[:max_chars]
+            budget = max_chars - len(suffix)
+            cut = full_text[:budget].rsplit("\n", 1)[0]
+            if len(cut) < budget * 0.7:
+                cut = full_text[:budget]
+            full_text = cut.rstrip() + suffix
 
         return {
             "title": title,

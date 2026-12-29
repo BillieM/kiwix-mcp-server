@@ -255,3 +255,106 @@ class ClientTests(unittest.IsolatedAsyncioTestCase):
         hit, = await client.search_kiwix("x", "coding")
         self.assertEqual(hit.path, "/content/stackoverflow.com_en/questions/42")
         self.assertEqual(len(self.calls), 5)
+
+    async def test_invalid_article_paths_rejected_before_requests(self):
+        async def unexpected(request):
+            self.fail(str(request.url))
+        client = self.client(unexpected)
+        for path in (
+            "/content/book/../admin", "/content/book/%2e%2E/admin",
+            "/content/book/%252e%252e%252fadmin", "/content/book/a%5c..%5cb",
+            "/content/a..b/Test", "/content/b!d/Test", "/content//Test", "/content/book",
+            "/content/book/Test?query", "/content/book/Test#section", "/content/book/Test%0a",
+            "/content/book/Test\n", "/catalog/v2/entries", "https://other/admin",
+            "https://other/content/book/../admin", "//other/content/book/Test", "A/../x",
+        ):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                await client.get_kiwix_article(path)
+        self.assertEqual(self.calls, [])
+
+    async def test_encoded_hash_and_question_titles_allowed(self):
+        async def handle(request):
+            if request.url.path.startswith("/catalog/"):
+                return catalog("wikipedia_en")
+            if request.url.raw_path in (b"/content/wikipedia_en/C%23", b"/content/wikipedia_en/A/C%23", b"/content/wikipedia_en/A/What%3F"):
+                return httpx.Response(200, html=ARTICLE)
+            return httpx.Response(404)
+        client = self.client(handle, base_url="https://main")
+        by_title = await client.get_wikipedia_article("C#")
+        self.assertEqual(by_title["path"], "/content/wikipedia_en/C%23")
+        by_encoded_path = await client.get_wikipedia_article("/content/wikipedia_en/A/C%23")
+        self.assertEqual(by_encoded_path["path"], "/content/wikipedia_en/A/C%23")
+        by_question = await client.get_wikipedia_article("What?")
+        self.assertEqual(by_question["path"], "/content/wikipedia_en/A/What%3F")
+
+    async def test_redirect_validation_every_hop(self):
+        for location in ("https://other/content/book/end", "//localhost/content/book/end",
+                         "http://main/content/book/end", "https://main:444/content/book/end",
+                         "/admin", "/content/book/%2e%2e/end", "../book/end", "/content/book/end?q"):
+            async def handle(request):
+                return httpx.Response(302, headers={"Location": "middle" if request.url.path.endswith("/start") else location})
+            self.calls.clear()
+            client = self.client(handle, base_url="https://main")
+            with self.subTest(location=location), self.assertRaises(ValueError):
+                await client.get_kiwix_article("https://external/content/book/start")
+            self.assertEqual([str(r.url) for r in self.calls],
+                             ["https://main/content/book/start", "https://main/content/book/middle"])
+
+    async def test_safe_redirect_and_loop_bound(self):
+        async def handle(request):
+            if request.url.path.endswith("/end"):
+                return httpx.Response(200, html=ARTICLE)
+            return httpx.Response(301, headers={"Location": "loop" if request.url.path.endswith("/loop") else "end"})
+        client = self.client(handle, base_url="https://main")
+        article = await client.get_kiwix_article("/content/book/start")
+        self.assertEqual(article["path"], "/content/book/end")
+        self.calls.clear()
+        with self.assertRaises(httpx.TooManyRedirects):
+            await client.get_kiwix_article("/content/book/loop")
+        self.assertEqual(len(self.calls), 6)
+
+    async def test_wikipedia_preference_and_absence(self):
+        async def handle(request):
+            return catalog(*ids)
+        ids = ["ifixit", "wikipedia_fr", "wikipedia_en_all"]
+        self.assertEqual((await self.client(handle).get_book()).book_id, "wikipedia_en_all")
+        ids.pop()
+        self.assertEqual((await self.client(handle).get_book()).book_id, "wikipedia_fr")
+        ids.pop()
+        with self.assertRaisesRegex(LookupError, "No Wikipedia"):
+            await self.client(handle).search_wikipedia("x")
+        self.assertEqual((await self.client(handle, book_override="ifixit").get_book()).book_id, "ifixit")
+
+    async def test_direct_read_during_catalog_outage(self):
+        for failure in ("503", "network"):
+            async def handle(request):
+                self.assertEqual(request.url.host, "main")
+                if request.url.path.startswith("/catalog/"):
+                    if failure == "network":
+                        raise httpx.ConnectError("offline")
+                    return httpx.Response(503)
+                return httpx.Response(200, html=ARTICLE)
+            client = self.client(handle, base_url="https://main", archive_url="https://archive")
+            self.assertEqual((await client.get_kiwix_article("/content/book/Test"))["title"], "Manual")
+
+    async def test_small_article_budget(self):
+        async def handle(request):
+            return httpx.Response(200, html=ARTICLE)
+        client = self.client(handle)
+        for budget in (0, 8, 32):
+            article = await client.get_kiwix_article("/content/book/Test", max_chars=budget)
+            self.assertLessEqual(len(article["content"]), budget)
+
+    def test_direct_text_and_nested_wrappers(self):
+        html = """<main><div>Direct text</div><details><p>More</p></details>
+        <figure><figcaption>Caption</figcaption></figure><aside><blockquote>Quote</blockquote></aside>
+        <!--noise--><script>noise</script><style>noise</style><div class="navbox">noise</div></main>"""
+        self.assertEqual(KiwixClient._extract_article(html)["content"], "Direct text\n\nMore\n\nCaption\n\n> Quote")
+
+    def test_many_sections_fit_article_budget(self):
+        html = "".join(f"<h2>{i}{'x' * 100}</h2><p>Text</p>" for i in range(100))
+        for section in (None, "missing"):
+            parsed = KiwixClient._extract_article(html, section=section, max_chars=500)
+            self.assertEqual(len(parsed["sections"]), 100)
+            self.assertLessEqual(len(parsed["content"]), 500)
+            self.assertTrue(parsed["content"].endswith("[truncated]"))
