@@ -214,3 +214,17 @@ class PartialCatalogue(unittest.IsolatedAsyncioTestCase):
             [dict(path=p, value="Manual") for p in ("/content/wiki", "/content/wiki/", "manual/")],
             "/content/wiki", 3)
         self.assertEqual([r.path for r in results], ["/content/wiki/manual/"])
+
+
+class ClientSetup(unittest.IsolatedAsyncioTestCase):
+    async def test_reuse_context_without_sharing_cookie_state(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(
+            httpx, "create_ssl_context", wraps=httpx.create_ssl_context
+        ) as create:
+            client = KiwixClient("https://fixture.invalid")
+            async with client._http() as first:
+                first.cookies.set("fixture", "one")
+            async with client._http() as second:
+                self.assertNotIn("fixture", second.cookies)
+            create.assert_called_once_with()
+            self.assertTrue(first.is_closed and second.is_closed)

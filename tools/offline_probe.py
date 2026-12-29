@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+from unittest.mock import patch
 import resource
 import statistics
 import subprocess
@@ -162,6 +163,18 @@ async def run(tmp):
     report["search"] = await measure(lambda: client.search_wikipedia("orbital"), lambda r: r[0].title == "Orbital")
     report["article"] = await measure(lambda: client.get_kiwix_article(f"/content/{BOOK}/Orbital"),
                                      lambda r: r["content"].count("orbits Earth") == 90)
+
+    # Unlike MockTransport, this includes the normal HTTP client construction.
+    async def synthetic_transport(transport, request):
+        assert request.url.host == "fixture.invalid"
+        return await handle(request)
+
+    with patch.dict(os.environ, {}, clear=True), patch.object(
+        httpx.AsyncHTTPTransport, "handle_async_request", synthetic_transport
+    ):
+        regular = KiwixClient(base_url="http://fixture.invalid", archive_url="")
+        report["warm_search_with_client_setup"] = await measure(
+            lambda: regular.search_wikipedia("orbital"), lambda r: r[0].title == "Orbital")
 
     class Offline:
         attempts = 0

@@ -187,6 +187,7 @@ class KiwixClient:
         self._archive_books: set[str] = set()
         self._refresh_after = 0.0
         self._catalog_lock = asyncio.Lock()
+        self._ssl_context = None
         self._primary = _Snapshot()
         self._archive = _Snapshot()
         self.book_override = (book_override or os.environ.get("KIWIX_BOOK") or "").strip() or None
@@ -195,7 +196,12 @@ class KiwixClient:
         self._cached_books: list[KiwixBook] | None = None
 
     def _http(self) -> httpx.AsyncClient:
+        # Reuse the trust store, but leave cookies and connection lifetimes
+        # scoped to each operation. Mock transports need no TLS setup.
+        if self._ssl_context is None:
+            self._ssl_context = httpx.create_ssl_context()
         return httpx.AsyncClient(
+            verify=self._ssl_context,
             base_url=self.base_url,
             timeout=self.timeout,
             follow_redirects=True,
