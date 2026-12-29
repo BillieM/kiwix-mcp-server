@@ -77,3 +77,19 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             await server.search_wikipedia("test", limit=0)
         self.assertEqual(backend.search_kiwix.await_args.kwargs["limit"], 25)
         self.assertEqual(backend.search_wikipedia.await_args.kwargs["limit"], 1)
+
+    @unittest.skipUnless(importlib.util.find_spec("kiwix_delta"), "optional kiwix-delta package")
+    async def test_offline_delta_catalog_and_backfill_budget(self):
+        from kiwix_delta import DeltaStore
+        db = Path(self.enterContext(tempfile.TemporaryDirectory())) / "notes.db"
+        with DeltaStore(db) as store:
+            store.upsert_document(doc_id="demo", source_id="s", library="notes",
+                                  title="Demo", path="/delta/notes/demo", content="Scope")
+        for raw, expected in [("invalid", 2), ("nan", 2), ("0.5", .5)]:
+            with patch.dict(os.environ, KIWIX_DELTA_DB=str(db), KIWIX_DELTA_BACKFILL_TIMEOUT=raw):
+                client = server._build_overlay_client(KiwixClient())
+            self.addCleanup(client.store.close)
+            self.assertEqual(client.backfill_timeout, expected)
+            with patch.object(server, "_client", client):
+                self.assertEqual(json.loads(await server.list_delta_libraries()),
+                                 [{"library": "notes", "documents": 1}])

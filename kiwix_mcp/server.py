@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import sqlite3
 import re
 from pathlib import Path
 from typing import Any
@@ -36,7 +38,14 @@ def _build_overlay_client(base_client: KiwixClient) -> Any:
             return base_client
         from kiwix_delta import DeltaStore, OverlayClient
 
-        return OverlayClient(DeltaStore(delta_db, read_only=True), base_client)
+        try:
+            timeout = float(os.environ.get("KIWIX_DELTA_BACKFILL_TIMEOUT", "2"))
+            if not math.isfinite(timeout) or timeout <= 0:
+                timeout = 2.0
+        except ValueError:
+            timeout = 2.0
+        store = DeltaStore(delta_db, read_only=True)
+        return OverlayClient(store, base_client, backfill_timeout=timeout)
     except Exception:
         return base_client
 
@@ -99,6 +108,20 @@ async def list_libraries() -> str:
         ensure_ascii=False,
         indent=2,
     )
+
+
+@mcp.tool()
+async def list_delta_libraries() -> str:
+    """List local Delta libraries and active document counts without contacting Kiwix."""
+    store = getattr(_client, "store", None)
+    if store is None:
+        return "[]"
+    try:
+        counts = store.list_libraries()
+    except sqlite3.Error:
+        return "[]"
+    return json.dumps([{"library": name, "documents": n} for name, n in counts.items()],
+                      ensure_ascii=False, indent=2)
 
 
 @mcp.tool()

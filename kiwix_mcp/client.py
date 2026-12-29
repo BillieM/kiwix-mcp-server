@@ -10,7 +10,6 @@ from itertools import zip_longest
 from urllib.parse import quote, unquote, urlparse
 
 import httpx
-from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT = 30.0
@@ -143,6 +142,11 @@ def _book_id_from_path(path: str) -> str:
 
 def _clean_ws(text: str) -> str:
     return re.sub(r"[ \t\r\f\v]+", " ", text).strip()
+
+
+def _plain_text(markup: str) -> str:
+    from bs4 import BeautifulSoup
+    return _clean_ws(BeautifulSoup(markup, "lxml").get_text(" "))
 
 
 def _normalize_article_title(raw: str) -> str:
@@ -522,7 +526,7 @@ class KiwixClient:
                 link = (item.findtext("link") or "").strip()
                 desc_el = item.find("description")
                 raw_desc = "".join(desc_el.itertext()) if desc_el is not None else ""
-                desc = _clean_ws(BeautifulSoup(raw_desc, "lxml").get_text(" ")) if "<" in raw_desc else _clean_ws(raw_desc)
+                desc = _plain_text(raw_desc) if "<" in raw_desc else _clean_ws(raw_desc)
                 path = _strip_kiwix_prefix(link, content_prefix)
                 if title and path and not cls._is_internal_path(title, path, query):
                     results.append(SearchResult(title=title, path=path, snippet=desc, library=_book_id_from_path(path)))
@@ -546,6 +550,7 @@ class KiwixClient:
 
     @classmethod
     def _parse_search_html(cls, html_text: str, content_prefix: str, limit: int, query: str = "") -> list[SearchResult]:
+        from bs4 import BeautifulSoup
         soup = BeautifulSoup(html_text, "lxml")
         results: list[SearchResult] = []
         seen: set[str] = set()
@@ -596,7 +601,7 @@ class KiwixClient:
             raw_title = item.get("value") or item.get("label")
             if not isinstance(raw_title, str) or not isinstance(item.get("path"), str):
                 continue
-            title = _clean_ws(BeautifulSoup(raw_title, "lxml").get_text(" ")) if ("<" in raw_title or "&" in raw_title) else _clean_ws(raw_title)
+            title = _plain_text(raw_title) if ("<" in raw_title or "&" in raw_title) else _clean_ws(raw_title)
             raw_path = str(item.get("path") or "")
             if not title or not raw_path:
                 continue
@@ -708,6 +713,7 @@ class KiwixClient:
 
     @staticmethod
     def _extract_article(html_text: str, section: str | None = None, max_chars: int = 12000) -> dict[str, object]:
+        from bs4 import BeautifulSoup, Comment, NavigableString, Tag
         soup = BeautifulSoup(html_text, "lxml")
 
         title = ""
