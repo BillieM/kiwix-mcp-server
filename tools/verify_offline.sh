@@ -1,6 +1,15 @@
 #!/bin/sh
 # Build wheels from clean tracked sources. Run outside both trees without pip or a network index.
 set -eu
+destination=
+if [ "${1:-}" = "--install" ]; then
+    destination=${2:?provide a new environment directory}
+    case "$destination" in
+        /*) ;;
+        *) destination=$PWD/$destination ;;
+    esac
+    shift 2
+fi
 source_mcp=$(cd "$(dirname "$0")/.." && pwd)
 source_delta=$(cd "${1:?pass the Delta checkout as argument 1}" && pwd)
 scratch=$(mktemp -d)
@@ -18,11 +27,17 @@ snapshot() {
     git -C "$1" archive --format=tar --output="$scratch/source.tar" "$revision"
     tar -xf "$scratch/source.tar" -C "$3"
 }
+harness=$(git -C "$source_mcp" rev-parse --verify HEAD)
+echo "Probe $harness" >&2
+git -C "$source_mcp" show "$harness:tools/offline_probe.py" > "$scratch/probe.py"
 snapshot "$source_mcp" "${2:-HEAD}" "$mcp"
 snapshot "$source_delta" "${3:-HEAD}" "$delta"
-uv venv --python "${TEST_PYTHON:-3.12}" env
-py=$scratch/env/bin/python
-UV_PROJECT_ENVIRONMENT="$scratch/env" uv sync --project "$mcp" --python "$py" --locked --no-install-project
+# An explicit install must never sync into an existing environment.
+venv=${destination:-$scratch/env}
+mkdir "$venv"
+uv venv --python "${TEST_PYTHON:-3.12}" "$venv"
+py=$venv/bin/python
+UV_PROJECT_ENVIRONMENT="$venv" uv sync --project "$mcp" --python "$py" --locked --no-install-project
 for project in "$mcp" "$delta"; do
     uv build --python "$py" --wheel --out-dir "$scratch/wheels" "$project"
 done
@@ -34,4 +49,7 @@ uv pip check --python "$py"
 for project in "$mcp" "$delta"; do
     "$py" -I -m unittest discover -s "$project/tests"
 done
-"$py" -I "$source_mcp/tools/offline_probe.py"
+"$py" -I "$scratch/probe.py"
+if [ -n "$destination" ]; then
+    echo "Verified $venv/bin/kiwix-mcp and $venv/bin/kiwix-delta" >&2
+fi
