@@ -207,7 +207,7 @@ class PartialCatalogue(unittest.IsolatedAsyncioTestCase):
         client = KiwixClient()
         with patch.object(client, "_http", side_effect=AssertionError("unexpected request")):
             with self.assertRaises(LookupError):
-                await client.get_kiwix_article("https://fixture.invalid/delta/notes/missing")
+                await client.get_kiwix_article("HTTPS://fixture.invalid/delta/notes/missing")
 
     def test_relative_directory_and_empty_article_path(self):
         results = KiwixClient._parse_suggest_json(

@@ -5,6 +5,8 @@ import os
 import re
 import time
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import zip_longest
 from urllib.parse import quote, unquote, urlparse
@@ -188,6 +190,7 @@ class KiwixClient:
         self._refresh_after = 0.0
         self._catalog_lock = asyncio.Lock()
         self._ssl_context = None
+        self._deadline = ContextVar("kiwix_backfill_deadline", default=None)
         self._primary = _Snapshot()
         self._archive = _Snapshot()
         self.book_override = (book_override or os.environ.get("KIWIX_BOOK") or "").strip() or None
@@ -208,11 +211,29 @@ class KiwixClient:
             headers={"User-Agent": "kiwix-mcp/0.1"},
         )
 
+    @contextmanager
+    def backfill_budget(self, seconds: float):
+        """Scope a short deadline to this search and its child tasks only."""
+        token = self._deadline.set(asyncio.get_running_loop().time() + seconds)
+        try:
+            yield
+        finally:
+            self._deadline.reset(token)
+
     async def _request(
         self, http: httpx.AsyncClient, base: str, path: str, params: dict[str, str] | None,
         *, last: bool, archive: bool,
     ) -> httpx.Response:
         timeout = self.timeout if last and not archive else min(3.0, self.timeout)
+        deadline = self._deadline.get()
+        if deadline is not None:
+            # Leave a usable slice for primary searches after slow optional
+            # catalogues and failed mirrors. Group siblings share wall time.
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                raise httpx.ReadTimeout("Backfill deadline reached")
+            fraction = 0.4 if archive or not last or path.startswith("/catalog/") else 0.9
+            timeout = min(timeout, remaining * fraction)
         try:
             # httpx timeouts are per I/O operation. Also bound a slow stream.
             async with asyncio.timeout(timeout):
@@ -627,7 +648,7 @@ class KiwixClient:
         max_chars: int = 12000,
     ) -> dict[str, object]:
         raw = title_or_path.strip()
-        if raw.startswith("/delta/") or (raw.startswith(("http://", "https://"))
+        if raw.startswith("/delta/") or (raw.lower().startswith(("http://", "https://"))
                                         and urlparse(raw).path.startswith("/delta/")):
             raise LookupError("Local delta document missing or unavailable")
         if not raw:
@@ -635,7 +656,7 @@ class KiwixClient:
         max_chars = max(500, min(int(max_chars), 50000))
 
         async with self._http() as http:
-            path_book_id = _book_id_from_path(urlparse(raw).path if raw.startswith(("http://", "https://")) else raw)
+            path_book_id = _book_id_from_path(urlparse(raw).path if raw.lower().startswith(("http://", "https://")) else raw)
             if path_book_id:
                 book = KiwixBook(book_id=path_book_id, content_prefix=f"/content/{path_book_id}", title=path_book_id)
             elif library and library.strip():
@@ -704,7 +725,7 @@ class KiwixClient:
 
     @staticmethod
     def _candidate_paths(raw: str, content_prefix: str) -> list[str]:
-        if raw.startswith("http://") or raw.startswith("https://"):
+        if raw.lower().startswith(("http://", "https://")):
             p = urlparse(raw).path
             if p:
                 return [p]

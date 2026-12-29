@@ -45,7 +45,8 @@ def _build_overlay_client(base_client: KiwixClient) -> Any:
         except ValueError:
             timeout = 2.0
         store = DeltaStore(delta_db, read_only=True)
-        return OverlayClient(store, base_client, backfill_timeout=timeout)
+        return OverlayClient(store, base_client, backfill_timeout=timeout,
+                             backfill_context=base_client.backfill_budget)
     except Exception:
         return base_client
 

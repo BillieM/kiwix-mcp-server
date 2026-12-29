@@ -93,3 +93,35 @@ class ServerTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(server, "_client", client):
                 self.assertEqual(json.loads(await server.list_delta_libraries()),
                                  [{"library": "notes", "documents": 1}])
+
+    @unittest.skipUnless(importlib.util.find_spec("kiwix_delta"), "optional kiwix-delta package")
+    async def test_slow_optional_catalog_preserves_primary_and_caches(self):
+        import asyncio
+        import httpx
+        from kiwix_delta import DeltaStore
+        from test_client import catalog, rss
+        db = Path(self.enterContext(tempfile.TemporaryDirectory())) / "notes.db"
+        with DeltaStore(db) as store:
+            store.upsert_document(doc_id="note", source_id="s", library="wikipedia_en",
+                                  title="Manual", path="/delta/wikipedia_en/note", content="Scope")
+        calls = []
+
+        async def fixture(request):
+            calls.append((request.url.host, request.url.path))
+            if request.url.host == "archive":
+                await asyncio.Event().wait()
+            if request.url.path.startswith("/catalog"):
+                return catalog("wikipedia_en")
+            return rss("/content/wikipedia_en/Scope")
+
+        base = KiwixClient("http://primary", archive_url="http://archive")
+        base._http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(fixture))
+        with patch.dict(os.environ, KIWIX_DELTA_DB=str(db), KIWIX_DELTA_BACKFILL_TIMEOUT="0.2"):
+            client = server._build_overlay_client(base)
+        self.addCleanup(client.store.close)
+        for _ in range(3):
+            hits = await client.search_wikipedia("Scope")
+            self.assertEqual([h.origin for h in hits], ["delta", "zim"])
+        self.assertEqual(calls.count(("archive", "/catalog/v2/entries")), 1)
+        self.assertEqual(calls.count(("primary", "/search")), 3)
+        self.assertIsNone(base._deadline.get())
