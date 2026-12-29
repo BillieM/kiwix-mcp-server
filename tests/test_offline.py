@@ -1,0 +1,170 @@
+import asyncio
+import os
+import unittest
+from unittest.mock import patch
+
+import httpx
+
+from kiwix_mcp.client import CatalogUnavailable, KiwixClient
+from test_client import catalog, rss
+
+
+class Offline(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {}, clear=True))
+        self.requests = []
+
+    def client(self, handler, base="http://primary", **kwargs):
+        async def transport(request):
+            self.requests.append((request.url.host, request.url.path))
+            return await handler(request)
+        client = KiwixClient(base_url=base, **kwargs)
+        client._http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(transport))
+        return client
+
+    async def test_concurrent_refresh_and_copy(self):
+        async def handler(request):
+            await asyncio.sleep(0)
+            return catalog("wikipedia_en", "mdwiki", "mdwiki")
+        client = self.client(handler)
+        results = await asyncio.gather(*(client.list_libraries() for _ in range(16)))
+        results[0].clear()
+        self.assertEqual(len(results[1]), 2)
+        self.assertEqual(len(await client.list_libraries()), 2)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_stale_expiry_and_recovery(self):
+        async def handler(request):
+            if down:
+                raise httpx.ConnectError("offline")
+            return catalog(book)
+        now = 10
+        book, down = "wikipedia_en_old", False
+        client = self.client(handler)
+        with patch("kiwix_mcp.client.time") as clock:
+            clock.monotonic.side_effect = lambda: now
+            self.assertEqual((await client.get_book()).book_id, book)
+            now += 601
+            down = True
+            self.assertEqual((await client.get_book()).book_id, book)
+            now += 29
+            self.assertEqual((await client.get_book()).book_id, book)
+            self.assertEqual(len(self.requests), 2)
+            now += 3000
+            with self.assertRaises(CatalogUnavailable):
+                await client.get_book()
+            for lib in ["general", "wiki"]:
+                self.assertEqual(await client.search_kiwix("x", lib), [])
+            self.assertEqual(len(self.requests), 3)
+            down, book = False, "wikipedia_en_new"
+            await client.list_libraries(force_refresh=True)
+            self.assertEqual((await client.get_book()).book_id, book)
+
+    async def test_archive_retries_independently(self):
+        async def handler(request):
+            if request.url.host == "primary":
+                return catalog("wikipedia_en")
+            if len(self.requests) == 2:
+                return httpx.Response(200, text="<bad")
+            return catalog("wikipedia_en", "mdwiki")
+        client = self.client(handler, archive_url="http://archive")
+        with patch("kiwix_mcp.client.time") as clock:
+            clock.monotonic.return_value = 5
+            self.assertEqual(len(await client.list_libraries()), 1)
+            clock.monotonic.return_value = 36
+            self.assertEqual(len(await client.list_libraries()), 2)
+            self.assertEqual(client._archive_books, {"mdwiki"})
+            self.assertEqual([h for h, _ in self.requests], ["primary", "archive", "archive"])
+
+    async def test_primary_down_archive_available(self):
+        async def handler(request):
+            if request.url.host == "primary":
+                raise httpx.ConnectTimeout("down")
+            if request.url.path.startswith("/catalog"):
+                return catalog("mdwiki")
+            return rss("/content/mdwiki/result")
+        client = self.client(handler, archive_url="http://archive")
+        self.assertEqual((await client.search_kiwix("x", "medical"))[0].title, "result")
+        self.assertEqual(self.requests[-1], ("archive", "/search"))
+
+    async def test_cancelled_owner_releases_waiters_without_partial_state(self):
+        started = asyncio.Event()
+
+        async def handler(request):
+            if len(self.requests) == 2:
+                started.set()
+                await asyncio.Event().wait()
+            return catalog("partial" if len(self.requests) == 1 else request.url.host)
+        client = self.client(handler, archive_url="http://archive")
+        task = asyncio.create_task(client.list_libraries())
+        await asyncio.wait_for(started.wait(), 1)
+        waiter = asyncio.create_task(client.list_libraries())
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        books = await asyncio.wait_for(waiter, 1)
+        self.assertEqual([b.book_id for b in books], ["primary", "archive"])
+
+    async def test_timeout_mirror_and_cancel_transport(self):
+        cancelled = []
+        async def handler(request):
+            if request.url.host == "slow":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.append(request.url.path)
+            return catalog("wikipedia_en") if request.url.path.startswith("/catalog") else rss("/content/wikipedia_en/x")
+        client = self.client(handler, "http://slow,http://fast", timeout=.02)
+        hits = await asyncio.wait_for(client.search_wikipedia("x"), 1)
+        self.assertEqual(hits[0].title, "x")
+        self.assertEqual(cancelled, ["/catalog/v2/entries", "/search"])
+
+    async def test_empty_and_broken_catalogues_try_equivalent_mirror(self):
+        async def handler(request):
+            if request.url.host == "bad":
+                return httpx.Response(200, text="<feed")
+            if request.url.host == "empty":
+                return catalog()
+            return catalog("mdwiki")
+        client = self.client(handler, "http://bad,http://empty,http://good")
+        self.assertEqual((await client.list_libraries())[0].book_id, "mdwiki")
+        with self.assertRaises(LookupError):
+            await client.get_book()
+
+    async def test_corrupt_links_skip_only_bad_entries(self):
+        async def handler(request):
+            if request.url.path.startswith("/catalog"):
+                return httpx.Response(200, text="""<feed xmlns="http://www.w3.org/2005/Atom">
+                    <entry><link type="text/html" href="http://[bad"/></entry>
+                    <entry><link type="text/html" href="/content/"/></entry>
+                    <entry><link type="text/html" href="/wrong/path"/>
+                    <link type="text/html; charset=UTF-8" href="/content/wikipedia_en/"/></entry></feed>""")
+            return rss("http://[bad", "/content/wikipedia_en/valid")
+        client = self.client(handler)
+        books = await client.list_libraries()
+        self.assertEqual([b.title for b in books], ["wikipedia_en"])
+        self.assertEqual((await client.search_wikipedia("x"))[0].title, "valid")
+
+    async def test_direct_path_and_override_without_catalog(self):
+        async def handler(request):
+            if request.url.path.startswith("/catalog"):
+                return httpx.Response(503)
+            if request.url.path.startswith("/content"):
+                return httpx.Response(200, html="<p>readable</p>")
+            return rss("/content/wiki/result")
+        client = self.client(handler, archive_url="http://archive", book_override="wiki")
+        self.assertEqual((await client.get_kiwix_article("/content/wiki/test"))["content"], "readable")
+        self.assertEqual((await client.search_wikipedia("test"))[0].title, "result")
+
+    async def test_throttle_and_transport_do_not_retry_formats(self):
+        async def handler(request):
+            if request.url.path.startswith("/catalog"):
+                return catalog("wikipedia_fr", "wikipedia_en")
+            if len(self.requests) == 2:
+                return httpx.Response(429)
+            raise httpx.ReadTimeout("offline")
+        client = self.client(handler)
+        self.assertEqual((await client.get_book()).book_id, "wikipedia_en")
+        for _ in range(2):
+            self.assertEqual(await client.search_wikipedia("x"), [])
+        self.assertEqual(len(self.requests), 3)

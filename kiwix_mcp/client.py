@@ -14,6 +14,9 @@ from bs4 import BeautifulSoup, NavigableString, Tag
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT = 30.0
+CATALOG_TTL = 600
+CATALOG_RETRY = 30
+CATALOG_MAX_AGE = 3600
 ATOM_NS = {"atom": "http://www.w3.org/2005/Atom"}
 
 
@@ -24,6 +27,17 @@ class KiwixBook:
     title: str
     summary: str = ""
     tags: str = ""
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    books: tuple[KiwixBook, ...] = ()
+    retry_at: float = 0
+    expires_at: float = 0
+
+
+class CatalogUnavailable(RuntimeError):
+    """No usable catalogue on any configured origin."""
 
 
 @dataclass(frozen=True)
@@ -135,8 +149,12 @@ def _strip_kiwix_prefix(href: str, content_prefix: str) -> str:
     """Normalize a Kiwix link into a clean /content/<book>/... path."""
     if not href:
         return ""
-    parsed = urlparse(href)
-    path = parsed.path or ""
+    try:
+        path = urlparse(href).path
+    except ValueError:
+        return ""
+    if not path or path.endswith("/") and path.count("/") < 4:
+        return ""
     if path.startswith("/content/"):
         return path
     if path.startswith("/"):
@@ -161,6 +179,9 @@ class KiwixClient:
         self.archive_url = (archive_url if archive_url is not None else os.getenv("KIWIX_ARCHIVE_URL", "")).strip().rstrip("/")
         self._archive_books: set[str] = set()
         self._refresh_after = 0.0
+        self._catalog_lock = asyncio.Lock()
+        self._primary = _Snapshot()
+        self._archive = _Snapshot()
         self.book_override = (book_override or os.environ.get("KIWIX_BOOK") or "").strip() or None
         self.timeout = timeout
         self._cached_book: KiwixBook | None = None
@@ -174,6 +195,15 @@ class KiwixClient:
             headers={"User-Agent": "kiwix-mcp/0.1"},
         )
 
+    async def _request(self, http, base, path, params, *, last, archive):
+        timeout = self.timeout if last and not archive else min(3.0, self.timeout)
+        try:
+            # httpx timeouts are per I/O operation. Also bound a slow stream.
+            async with asyncio.timeout(timeout):
+                return await http.get(base + path, params=params, timeout=timeout)
+        except TimeoutError as exc:
+            raise httpx.ReadTimeout("Kiwix request exceeded its deadline") from exc
+
     async def _get(
         self, http: httpx.AsyncClient, path: str, *, params: dict[str, str] | None = None,
         archive: bool = False,
@@ -182,9 +212,8 @@ class KiwixClient:
         urls = [self.archive_url] if archive else self.base_urls
         for index, base in enumerate(urls):
             last = index == len(urls) - 1
-            timeout = self.timeout if last and not archive else min(3.0, self.timeout)
             try:
-                response = await http.get(base + path, params=params, timeout=timeout)
+                response = await self._request(http, base, path, params, last=last, archive=archive)
             except httpx.TransportError:
                 if last:
                     raise
@@ -193,41 +222,70 @@ class KiwixClient:
                 return response
         raise RuntimeError("No Kiwix URL configured")
 
-    async def _catalog(self, http: httpx.AsyncClient, *, archive: bool) -> list[KiwixBook]:
-        response = await self._get(http, "/catalog/v2/entries", params={"count": "-1"}, archive=archive)
-        response.raise_for_status()
-        return self._parse_catalog_entries(response.text)
+    async def _refresh(self, http: httpx.AsyncClient, old: _Snapshot, *,
+                       archive: bool, force: bool) -> _Snapshot:
+        if not force and time.monotonic() < old.retry_at:
+            return old
+        urls = [self.archive_url] if archive else self.base_urls
+        for index, base in enumerate(urls):
+            try:
+                response = await self._request(
+                    http, base, "/catalog/v2/entries", {"count": "-1"},
+                    last=index == len(urls) - 1, archive=archive,
+                )
+                if response.is_client_error:
+                    break
+                response.raise_for_status()
+                books = self._parse_catalog_entries(response.text)
+            except (httpx.HTTPError, httpx.InvalidURL, ET.ParseError, ValueError):
+                continue
+            if books:
+                now = time.monotonic()
+                return _Snapshot(tuple(books), now + CATALOG_TTL, now + CATALOG_MAX_AGE)
+        now = time.monotonic()
+        if now < old.expires_at:
+            return _Snapshot(old.books, min(now + CATALOG_RETRY, old.expires_at), old.expires_at)
+        return _Snapshot(retry_at=now + CATALOG_RETRY)
+
+    def _catalog_copy(self) -> list[KiwixBook]:
+        if not self._cached_books:
+            raise CatalogUnavailable("No usable Kiwix catalogue. Check servers or retry shortly.")
+        return self._cached_books.copy()
 
     async def list_libraries(
         self,
         client: httpx.AsyncClient | None = None,
         force_refresh: bool = False,
     ) -> list[KiwixBook]:
-        if self._cached_books is not None and not force_refresh and time.monotonic() < self._refresh_after:
-            return list(self._cached_books)
-        if client is None:
-            async with self._http() as http:
-                return await self.list_libraries(http, force_refresh)
+        if not force_refresh and time.monotonic() < self._refresh_after:
+            return self._catalog_copy()
+        async with self._catalog_lock:
+            if not force_refresh and time.monotonic() < self._refresh_after:
+                return self._catalog_copy()
+            if client is None:
+                async with self._http() as http:
+                    await self._update_catalog(http, force_refresh)
+            else:
+                await self._update_catalog(client, force_refresh)
+            return self._catalog_copy()
 
-        books = await self._catalog(client, archive=False)
-        if not books:
-            raise RuntimeError(f"No ZIM books found at {self.base_url}/catalog/v2/entries")
-        archive_books = []
+    async def _update_catalog(self, client: httpx.AsyncClient, force: bool) -> None:
+        # Stage both snapshots. Cancellation must never publish half a refresh.
+        primary = await self._refresh(client, self._primary, archive=False, force=force)
+        archive = _Snapshot(retry_at=float("inf"))
         if self.archive_url and self.archive_url not in self.base_urls:
-            try:
-                archive_books = await self._catalog(client, archive=True)
-            except (httpx.HTTPError, httpx.InvalidURL, ET.ParseError, ValueError):
-                # The optional archive can be offline. Retry on a later call.
-                pass
+            archive = await self._refresh(client, self._archive, archive=True, force=force)
 
-        by_id = {book.book_id: book for book in books}
-        self._archive_books = {book.book_id for book in archive_books} - by_id.keys()
-        for book in archive_books:
+        by_id = {}
+        for book in primary.books:
             by_id.setdefault(book.book_id, book)
+        self._archive_books = {book.book_id for book in archive.books} - by_id.keys()
+        for book in archive.books:
+            by_id.setdefault(book.book_id, book)
+        self._primary, self._archive = primary, archive
         self._cached_books = list(by_id.values())
         self._cached_book = None
-        self._refresh_after = time.monotonic() + (30 if self.archive_url and not archive_books else 600)
-        return list(self._cached_books)
+        self._refresh_after = min(primary.retry_at, archive.retry_at)
 
     async def resolve_book(
         self,
@@ -292,33 +350,32 @@ class KiwixClient:
         books: list[KiwixBook] = []
         for entry in root.findall("atom:entry", ATOM_NS):
             title = (entry.findtext("atom:title", default="", namespaces=ATOM_NS) or "").strip()
-            entry_name = (entry.findtext("atom:name", default="", namespaces=ATOM_NS) or "").strip()
             summary = _clean_ws(entry.findtext("atom:summary", default="", namespaces=ATOM_NS) or "")
             tags = _clean_ws(entry.findtext("atom:category", default="", namespaces=ATOM_NS) or "")
             if not tags:
                 cat_terms = [c.attrib.get("term", "") for c in entry.findall("atom:category", ATOM_NS) if c.attrib.get("term")]
                 tags = "; ".join(cat_terms)
-            content_prefix = ""
             for link in entry.findall("atom:link", ATOM_NS):
-                if link.attrib.get("type") == "text/html" and link.attrib.get("href"):
-                    content_prefix = link.attrib["href"].rstrip("/")
-                    break
-            if not content_prefix:
-                continue
-            # content_prefix is typically "/content/<book_id>"
-            parsed_path = urlparse(content_prefix).path.rstrip("/")
-            book_id = parsed_path.split("/")[-1] if parsed_path else entry_name
-            if not book_id:
-                continue
-            books.append(KiwixBook(book_id=book_id, content_prefix=parsed_path, title=title or book_id, summary=summary, tags=tags))
+                if link.get("type", "").split(";")[0].strip().lower() != "text/html":
+                    continue
+                try:
+                    path = urlparse(link.get("href", "").strip()).path.rstrip("/")
+                except ValueError:
+                    continue
+                book_id = _book_id_from_path(path)
+                if not book_id or path != f"/content/{book_id}" or book_id in (".", ".."):
+                    continue
+                books.append(KiwixBook(book_id, path, title or book_id, summary, tags))
+                break
         return books
 
     @staticmethod
     def _pick_wikipedia_book(books: list[KiwixBook]) -> KiwixBook:
-        for b in books:
-            if "wikipedia_en" in b.book_id.lower() or "wikipedia" in b.book_id.lower():
-                return b
-        return books[0]
+        for prefix in ("wikipedia_en", "wikipedia"):
+            for b in books:
+                if b.book_id.lower().startswith(prefix):
+                    return b
+        raise LookupError("No Wikipedia book in the Kiwix catalogue")
 
     async def search_kiwix(self, query: str, library: str = "all", limit: int = 8) -> list[SearchResult]:
         query = query.strip()
@@ -330,10 +387,16 @@ class KiwixClient:
             if key in ("all", "*", ""):
                 return await self._search_book(http, query, None, limit)
             if key not in _LIBRARY_GROUPS:
-                book = await self.resolve_book(library, http)
+                try:
+                    book = await self.resolve_book(library, http)
+                except CatalogUnavailable:
+                    return []
                 return await self._search_book(http, query, book, limit)
 
-            books = await self.list_libraries(http)
+            try:
+                books = await self.list_libraries(http)
+            except CatalogUnavailable:
+                return []
             prefixes = _LIBRARY_GROUPS[key]
             slots = asyncio.Semaphore(8)
 
@@ -372,8 +435,10 @@ class KiwixClient:
         for path, params, parse in requests:
             try:
                 response = await self._get(http, path, params=params, archive=archive)
-            except httpx.RequestError:
+            except (httpx.RequestError, httpx.InvalidURL):
                 # Do not repeat a failed request (e.g. timeout or redirect loop) for other formats.
+                return []
+            if response.status_code in (401, 403, 429):
                 return []
             if response.status_code != 200:
                 continue
@@ -383,6 +448,8 @@ class KiwixClient:
                 continue
             hits: dict[str, SearchResult] = {}
             for hit in parse(data, prefix, count, query):
+                if not hit.library or not hit.title:
+                    continue
                 if book and hit.library != book.book_id:
                     continue
                 if not book and any(name in hit.library.lower() for name in _LARGE_ARCHIVES):
@@ -395,9 +462,20 @@ class KiwixClient:
         return []
 
     async def search_wikipedia(self, query: str, limit: int = 8) -> list[SearchResult]:
+        query = query.strip()
+        if not query:
+            return []
         async with self._http() as http:
-            book = await self.get_book(http)
-        return await self.search_kiwix(query=query, library=book.book_id, limit=limit)
+            try:
+                book = await self.get_book(http)
+            except CatalogUnavailable:
+                return []
+            if self.book_override and self.archive_url:
+                try:
+                    await self.list_libraries(http)
+                except CatalogUnavailable:
+                    pass
+            return await self._search_book(http, query, book, max(1, min(int(limit), 25)))
 
     @staticmethod
     def _is_internal_path(title: str, path: str, query: str = "") -> bool:
@@ -479,10 +557,10 @@ class KiwixClient:
             if "/content/" not in href:
                 continue
             path = _strip_kiwix_prefix(href, content_prefix)
-            if path in seen:
+            if not path or path in seen:
                 continue
             title = _clean_ws(a.get_text(" "))
-            if cls._is_internal_path(title, path, query):
+            if not title or not path or cls._is_internal_path(title, path, query):
                 continue
             seen.add(path)
             cite = li.find("cite") or li.find(class_=re.compile("snippet|excerpt|desc", re.I))
@@ -509,13 +587,15 @@ class KiwixClient:
             # kiwix-serve /suggest returns entries with label/value/path/kind
             if item.get("kind") == "search":
                 continue
-            raw_title = str(item.get("value") or item.get("label") or "")
+            raw_title = item.get("value") or item.get("label")
+            if not isinstance(raw_title, str) or not isinstance(item.get("path"), str):
+                continue
             title = _clean_ws(BeautifulSoup(raw_title, "lxml").get_text(" ")) if ("<" in raw_title or "&" in raw_title) else _clean_ws(raw_title)
             raw_path = str(item.get("path") or "")
             if not title or not raw_path:
                 continue
             path = _strip_kiwix_prefix(raw_path, content_prefix)
-            if cls._is_internal_path(title, path, query):
+            if not title or not path or cls._is_internal_path(title, path, query):
                 continue
             results.append(SearchResult(title=title, path=path, snippet="(title suggestion)", library=_book_id_from_path(path)))
             if len(results) >= limit:
@@ -545,7 +625,10 @@ class KiwixClient:
 
             # A pasted path or KIWIX_BOOK override may bypass resolve_book.
             if self.archive_url and (path_book_id or self.book_override):
-                await self.list_libraries(http)
+                try:
+                    await self.list_libraries(http)
+                except CatalogUnavailable:
+                    pass  # An explicit primary path can work without OPDS.
             archive = book.book_id in self._archive_books
             candidates = self._candidate_paths(raw, book.content_prefix)
             resp: httpx.Response | None = None

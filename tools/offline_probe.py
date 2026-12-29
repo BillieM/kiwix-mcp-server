@@ -146,7 +146,8 @@ async def run(tmp):
     report["catalogue"] = await measure(lambda: client.list_libraries(force_refresh=True), lambda r: len(r) == 22)
     report["cached"] = await measure(client.list_libraries, lambda r: len(r) == 22)
     calls.clear()
-    client._refresh_after = 0
+    client = KiwixClient(base_url="http://fixture.invalid", archive_url="")
+    client._http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle))
     batch = await asyncio.gather(*(client.list_libraries() for _ in range(16)))
     assert all(len(b) == 22 for b in batch)
     report["requests_for_16_readers"] = len(calls)
