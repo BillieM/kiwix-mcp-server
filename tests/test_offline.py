@@ -187,3 +187,30 @@ class ArticleFixtures(unittest.TestCase):
             self.assertTrue(result["truncated"])
             self.assertLessEqual(len(result["content"]), 500)
             self.assertTrue(result["content"].endswith("[truncated]"))
+
+
+class PartialCatalogue(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_book_returns_empty_and_ambiguity_remains_explicit(self):
+        async def handler(request):
+            if request.url.host == "primary":
+                raise httpx.ConnectTimeout("down")
+            return catalog("mdwiki", "manual_a", "manual_b")
+        with patch.dict(os.environ, {}, clear=True):
+            client = KiwixClient("http://primary", archive_url="http://archive")
+        client._http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        self.assertEqual(await client.search_wikipedia("x"), [])
+        self.assertEqual(await client.search_kiwix("x", library="wiki"), [])
+        with self.assertRaisesRegex(LookupError, "Ambiguous"):
+            await client.search_kiwix("x", library="manual")
+
+    async def test_absolute_delta_path_stays_local(self):
+        client = KiwixClient()
+        with patch.object(client, "_http", side_effect=AssertionError("unexpected request")):
+            with self.assertRaises(LookupError):
+                await client.get_kiwix_article("https://fixture.invalid/delta/notes/missing")
+
+    def test_relative_directory_and_empty_article_path(self):
+        results = KiwixClient._parse_suggest_json(
+            [dict(path=p, value="Manual") for p in ("/content/wiki", "/content/wiki/", "manual/")],
+            "/content/wiki", 3)
+        self.assertEqual([r.path for r in results], ["/content/wiki/manual/"])

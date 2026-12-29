@@ -36,6 +36,10 @@ class _Snapshot:
     expires_at: float = 0
 
 
+class MissingBook(LookupError):
+    """An unavailable book, distinct from an ambiguous selection."""
+
+
 class CatalogUnavailable(RuntimeError):
     """No usable catalogue on any configured origin."""
 
@@ -153,13 +157,12 @@ def _strip_kiwix_prefix(href: str, content_prefix: str) -> str:
         path = urlparse(href).path
     except ValueError:
         return ""
-    if not path or path.endswith("/") and path.count("/") < 4:
+    if not path.startswith("/content/"):
+        path = f"{content_prefix}/{path.lstrip('/')}"
+    book = _book_id_from_path(path)
+    if not book or not path[len(f"/content/{book}"):].strip("/"):
         return ""
-    if path.startswith("/content/"):
-        return path
-    if path.startswith("/"):
-        return f"{content_prefix}{path}"
-    return f"{content_prefix}/{path}"
+    return path
 
 
 class KiwixClient:
@@ -195,7 +198,10 @@ class KiwixClient:
             headers={"User-Agent": "kiwix-mcp/0.1"},
         )
 
-    async def _request(self, http, base, path, params, *, last, archive):
+    async def _request(
+        self, http: httpx.AsyncClient, base: str, path: str, params: dict[str, str] | None,
+        *, last: bool, archive: bool,
+    ) -> httpx.Response:
         timeout = self.timeout if last and not archive else min(3.0, self.timeout)
         try:
             # httpx timeouts are per I/O operation. Also bound a slow stream.
@@ -328,7 +334,7 @@ class KiwixClient:
             raise LookupError(f"Ambiguous library {library!r}; matches: {choices}")
 
         available = ", ".join(b.book_id for b in books)
-        raise LookupError(f"Library {library!r} not found. Available libraries: {available}")
+        raise MissingBook(f"Library {library!r} not found. Available libraries: {available}")
 
     async def get_book(self, client: httpx.AsyncClient | None = None) -> KiwixBook:
         if self._cached_book is not None and (self.book_override or time.monotonic() < self._refresh_after):
@@ -375,7 +381,7 @@ class KiwixClient:
             for b in books:
                 if b.book_id.lower().startswith(prefix):
                     return b
-        raise LookupError("No Wikipedia book in the Kiwix catalogue")
+        raise MissingBook("No Wikipedia book in the Kiwix catalogue")
 
     async def search_kiwix(self, query: str, library: str = "all", limit: int = 8) -> list[SearchResult]:
         query = query.strip()
@@ -389,13 +395,13 @@ class KiwixClient:
             if key not in _LIBRARY_GROUPS:
                 try:
                     book = await self.resolve_book(library, http)
-                except CatalogUnavailable:
+                except (CatalogUnavailable, MissingBook):
                     return []
                 return await self._search_book(http, query, book, limit)
 
             try:
                 books = await self.list_libraries(http)
-            except CatalogUnavailable:
+            except (CatalogUnavailable, MissingBook):
                 return []
             prefixes = _LIBRARY_GROUPS[key]
             slots = asyncio.Semaphore(8)
@@ -468,7 +474,7 @@ class KiwixClient:
         async with self._http() as http:
             try:
                 book = await self.get_book(http)
-            except CatalogUnavailable:
+            except (CatalogUnavailable, MissingBook):
                 return []
             if self.book_override and self.archive_url:
                 try:
@@ -610,7 +616,8 @@ class KiwixClient:
         max_chars: int = 12000,
     ) -> dict[str, object]:
         raw = title_or_path.strip()
-        if raw.startswith("/delta/"):
+        if raw.startswith("/delta/") or (raw.startswith(("http://", "https://"))
+                                        and urlparse(raw).path.startswith("/delta/")):
             raise LookupError("Local delta document missing or unavailable")
         if not raw:
             raise ValueError("title_or_path must not be empty")
