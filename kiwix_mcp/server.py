@@ -1,0 +1,229 @@
+from __future__ import annotations
+
+import json
+import os
+import re
+from pathlib import Path
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+
+from .client import KiwixClient
+
+_ZIM_DATE_RE = re.compile(r"_(20\d{2}-\d{2}(?:-\d{2})?)$")
+
+
+def _infer_zim_date(library: str) -> str:
+    m = _ZIM_DATE_RE.search((library or "").strip())
+    return m.group(1) if m else ""
+
+
+def _resolve_delta_db_path() -> Path | None:
+    env_val = os.environ.get("KIWIX_DELTA_DB")
+    if env_val is not None:
+        raw = env_val.strip()
+        if not raw or raw.lower() in {"0", "false", "none", "off"}:
+            return None
+        candidate = Path(raw).expanduser()
+        return candidate if candidate.is_file() else None
+    return None
+
+
+def _build_overlay_client(base_client: KiwixClient) -> Any:
+    delta_db = _resolve_delta_db_path()
+    if delta_db is None:
+        return base_client
+    try:
+        from kiwix_delta import DeltaStore, OverlayClient
+
+        return OverlayClient(DeltaStore(delta_db), base_client)
+    except Exception:
+        return base_client
+
+
+mcp = MCPServer("kiwix-wikipedia")
+_base_client = KiwixClient(
+    archive_url=os.environ.get("KIWIX_ARCHIVE_URL"),
+    book_override=os.environ.get("KIWIX_BOOK"),
+)
+_client = _build_overlay_client(_base_client)
+
+
+def _format_article(article: dict[str, object]) -> str:
+    library = str(article.get("library", ""))
+    origin = str(article.get("origin") or "zim")
+    fetched_at = str(article.get("fetched_at") or _infer_zim_date(library))
+    header = [
+        f"Title: {article['title']}",
+        f"Library: {library}",
+        f"Origin: {origin}",
+    ]
+    if fetched_at:
+        header.append(f"Fetched: {fetched_at}")
+    if article.get("revid"):
+        header.append(f"Revision: {article['revid']}")
+    header.extend(
+        [
+            f"Path: {article['path']}",
+            f"URL: {article['url']}",
+        ]
+    )
+    if article.get("section"):
+        header.append(f"Filtered section: {article['section']}")
+    if article.get("available_sections"):
+        header.append("Available sections: " + ", ".join(article["available_sections"]))
+    if article.get("truncated"):
+        header.append("Truncated: true")
+    return "\n".join(header) + "\n\n" + str(article["content"])
+
+
+@mcp.tool()
+async def list_libraries() -> str:
+    """List installed primary ZIMs and libraries on the configured archive when reachable.
+
+    Returns:
+        JSON list of libraries with book_id, title, content_prefix, and summary/tags.
+    """
+    books = await _base_client.list_libraries()
+    return json.dumps(
+        [
+            {
+                "book_id": b.book_id,
+                "title": b.title,
+                "content_prefix": b.content_prefix,
+                "summary": b.summary,
+                "tags": b.tags,
+            }
+            for b in books
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def search_kiwix(query: str, library: str = "all", limit: int = 8) -> str:
+    """Search Kiwix by domain, alias, or exact book ID.
+
+    Groups: medical, repair, survival, coding, science, general. Groups interleave
+    matching primary and archive books. "all" searches the primary and excludes
+    Stack Overflow, Gutenberg, Survivor Library and Khan Academy. Request these
+    by alias or ID, or use "coding" to include Stack Overflow.
+
+    If enabled, local overlay results (origin="delta") rank ahead of ZIM results (origin="zim").
+
+    Args:
+        query: Search query string.
+        library: Domain group, book_id, unambiguous substring/alias, or "all" (default).
+        limit: Maximum number of results to return (1-25, default 8).
+
+    Returns:
+        JSON list of matching entries with library, title, path, snippet, origin, and fetched_at.
+    """
+    results = await _client.search_kiwix(query=query, library=library, limit=limit)
+    return json.dumps(
+        [
+            {
+                "library": r.library,
+                "title": r.title,
+                "path": r.path,
+                "snippet": r.snippet,
+                "origin": getattr(r, "origin", "zim"),
+                "fetched_at": getattr(r, "fetched_at", "") or _infer_zim_date(r.library),
+            }
+            for r in results
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def get_kiwix_article(
+    title_or_path: str,
+    library: str | None = None,
+    section: str | None = None,
+    max_chars: int = 12000,
+) -> str:
+    """Fetch and extract clean text from an article in any Kiwix library or fresh delta overlay.
+
+    Args:
+        title_or_path: Article title or full /delta/... or /content/<book_id>/... path returned by search_kiwix.
+        library: Optional library book_id/alias when passing a plain title (auto-inferred from /delta/... and /content/... paths).
+        section: Optional substring to filter to a specific section heading.
+        max_chars: Maximum character length of extracted text (500-50000, default 12000).
+
+    Returns:
+        Article metadata (including Origin and Fetched provenance) and clean markdown-formatted text.
+    """
+    article = await _client.get_kiwix_article(
+        title_or_path=title_or_path,
+        library=library,
+        section=section,
+        max_chars=max_chars,
+    )
+    return _format_article(article)
+
+
+@mcp.tool()
+async def search_wikipedia(query: str, limit: int = 8) -> str:
+    """Search the local Kiwix Wikipedia instance (with fresh delta overlay prioritized) for articles matching a query.
+
+    Args:
+        query: Search query string (keywords, exact title, name, place, or topic).
+        limit: Maximum number of results to return (1-25, default 8).
+
+    Returns:
+        JSON list of matching articles with title, path, snippet, library, origin, and fetched_at.
+    """
+    results = await _client.search_wikipedia(query=query, limit=limit)
+    return json.dumps(
+        [
+            {
+                "title": r.title,
+                "path": r.path,
+                "snippet": r.snippet,
+                "library": r.library,
+                "origin": getattr(r, "origin", "zim"),
+                "fetched_at": getattr(r, "fetched_at", "") or _infer_zim_date(r.library),
+            }
+            for r in results
+        ],
+        ensure_ascii=False,
+        indent=2,
+    )
+
+
+@mcp.tool()
+async def get_wikipedia_article(
+    title_or_path: str,
+    section: str | None = None,
+    max_chars: int = 12000,
+    library: str | None = None,
+) -> str:
+    """Fetch and extract clean text (including infoboxes, headings, lists, and compact tables) from a Wikipedia article on Kiwix or fresh delta overlay.
+
+    Args:
+        title_or_path: Article title (e.g. "Mount Kilimanjaro") or path returned by search_wikipedia or search_kiwix.
+        section: Optional substring to filter to a specific section heading (e.g. "History").
+        max_chars: Maximum character length of extracted article text (500-50000, default 12000).
+        library: Optional library override when passing a plain title (defaults to Wikipedia).
+
+    Returns:
+        Article metadata (including Origin and Fetched provenance) and clean markdown-formatted text.
+    """
+    article = await _client.get_wikipedia_article(
+        title_or_path=title_or_path,
+        section=section,
+        max_chars=max_chars,
+        library=library,
+    )
+    return _format_article(article)
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

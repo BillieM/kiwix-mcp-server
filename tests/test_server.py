@@ -1,0 +1,55 @@
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from kiwix_mcp.client import KiwixBook, KiwixClient, SearchResult
+
+# Importing the server must never open a developer's own database in tests.
+with patch.dict(os.environ, KIWIX_DELTA_DB="none"):
+    from kiwix_mcp import server
+
+
+class ServerTests(unittest.IsolatedAsyncioTestCase):
+    def test_overlay_requires_explicit_path(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(Path, "is_file", return_value=True):
+            self.assertIsNone(server._resolve_delta_db_path())
+
+    @unittest.skipUnless(importlib.util.find_spec("kiwix_delta"), "optional kiwix-delta package")
+    async def test_overlay_provenance_and_article_sections(self):
+        from kiwix_delta import OverlayClient
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        db = Path(tmp) / "delta.db"
+        db.touch()
+        base = KiwixClient()
+        with patch.dict(os.environ, KIWIX_DELTA_DB=str(db)):
+            overlay = server._build_overlay_client(base)
+        self.assertIsInstance(overlay, OverlayClient)
+        self.addCleanup(overlay.store.close)
+        overlay.store.upsert_document(
+            doc_id="manual", source_id="test", library="local", title="Manual",
+            path="/delta/local/manual", content="## Start\nNew manual\n## End\nDone",
+        )
+        zim = SearchResult("Old manual", "/content/ifixit_2026-08/A", "old", "ifixit_2026-08")
+        with patch.object(server, "_client", overlay), patch.object(base, "search_kiwix", AsyncMock(return_value=[zim])):
+            hits = json.loads(await server.search_kiwix("manual"))
+            self.assertEqual([h["origin"] for h in hits], ["delta", "zim"])
+            self.assertEqual(hits[1]["fetched_at"], "2026-08")
+            article = await server.get_kiwix_article(hits[0]["path"], section="Start")
+            self.assertIn("Origin: delta", article)
+            self.assertIn("Available sections: Start, End", article)
+            self.assertIn("New manual", article)
+            self.assertNotIn("Done", article)
+
+    async def test_without_overlay(self):
+        base = KiwixClient()
+        with patch.dict(os.environ, KIWIX_DELTA_DB="none"):
+            self.assertIs(server._build_overlay_client(base), base)
+        books = [KiwixBook(name, f"/content/{name}", name) for name in ("wikipedia_en", "gutenberg")]
+        with patch.object(server._base_client, "list_libraries", AsyncMock(return_value=books)):
+            self.assertEqual([b["book_id"] for b in json.loads(await server.list_libraries())],
+                             ["wikipedia_en", "gutenberg"])
