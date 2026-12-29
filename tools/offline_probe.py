@@ -33,7 +33,7 @@ def summary(samples):
                 p95_ms=round(ordered[math.ceil(.95 * len(samples)) - 1], 4))
 
 
-async def stdio(tmp, db):
+async def stdio(tmp, db, *, expect_delta=True):
     # Intercept the installed process at the HTTP transport. Deny unexpected connects.
     hook = tmp / "sitecustomize.py"
     hook.write_text("""
@@ -92,14 +92,17 @@ httpx.AsyncHTTPTransport.handle_async_request = fixture
         assert {"list_libraries", "search_kiwix", "get_kiwix_article"} <= tools
         assert len(json.loads(await call("list_libraries"))) == 22
         hits = json.loads(await call("search_kiwix", query="telescope"))
-        assert [h["origin"] for h in hits] == ["delta", "zim"], hits
+        origins = ["delta", "zim"] if expect_delta else ["zim"]
+        assert [h["origin"] for h in hits] == origins, hits
         first_search = (time.perf_counter() - start) * 1000
-        for hit, text in zip(hits, ("cabinet seven", "orbits Earth")):
+        for hit in hits:
+            text = "cabinet seven" if hit["origin"] == "delta" else "orbits Earth"
             article = await call("get_kiwix_article", title_or_path=hit["path"])
             assert text in article and "Origin: " + hit["origin"] in article
         through_article = (time.perf_counter() - start) * 1000
         if "list_delta_libraries" in tools:
-            assert json.loads(await call("list_delta_libraries")) == [{"library": "local", "documents": 1}]
+            expected = [{"library": "local", "documents": 1}] if expect_delta else []
+            assert json.loads(await call("list_delta_libraries")) == expected
         assert json.loads(await call("search_wikipedia", query="orbital"))[0]["library"] == BOOK
         assert "orbits Earth" in await call("get_wikipedia_article", title_or_path="Orbital")
     finally:
@@ -211,6 +214,26 @@ async def run(tmp):
             bounded = OverlayClient(store, backend, backfill_timeout=.004)
             await timed("partial_with_4ms_budget", lambda: bounded.search_kiwix("marker321"), lambda r: len(r) == 1)
     report["database_bytes"] = db.stat().st_size
+    # A skewed case where the best-scoring documents arrive last. The
+    # repeated stem forces FTS5 to evaluate many possible snippet windows.
+    long_db = tmp / "repeated.db"
+    with DeltaStore(long_db) as writer:
+        for i in range(96):
+            writer.upsert_document(doc_id=str(i), source_id="demo", library="notes", title=f"Guide {i}",
+                                   path=f"/delta/notes/{i}", content="orbit " + "the sun orbits the galaxy " * 800,
+                                   updated_at=f"2026-01-01T00:{i // 60:02}:{i % 60:02}Z")
+    with DeltaStore(long_db, **({"read_only": True} if readonly else {})) as store:
+        async def repeated():
+            return store.search("orbit", limit=8)
+        report["fts_repeated"] = await measure(
+            repeated, lambda r: [h.doc_id for h in r] == [str(i) for i in range(95, 87, -1)], n=5)
+    report["repeated_database_bytes"] = long_db.stat().st_size
+    for name, content in (("absent.db", None), ("corrupt.db", b"not a database")):
+        broken = tmp / name
+        if content:
+            broken.write_bytes(content)
+        await stdio(tmp, broken, expect_delta=False)
+        assert (broken.read_bytes() if broken.exists() else None) == content
     report["peak_self_rss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     report["peak_child_rss"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
     return report
