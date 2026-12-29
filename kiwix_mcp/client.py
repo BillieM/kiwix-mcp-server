@@ -10,7 +10,7 @@ from itertools import zip_longest
 from urllib.parse import quote, unquote, urlparse
 
 import httpx
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT = 30.0
@@ -719,33 +719,18 @@ class KiwixClient:
             or soup
         )
 
-        # Strip non-content boilerplate while preserving infoboxes and prose/tables
-        for sel in (
-            "script",
-            "style",
-            "noscript",
-            "iframe",
-            "svg",
-            ".navbox",
-            ".vertical-navbox",
-            ".sistersitebox",
-            ".mw-editsection",
-            ".reference",
-            "sup.reference",
-            ".reflist",
-            ".mw-references-wrap",
-            ".noprint",
-            ".metadata",
-            ".hatnote",
-            ".portal",
-            ".mw-empty-elt",
-            ".toc",
-            "#toc",
-            ".mw-jump-link",
-            "footer",
-            ".shortdescription",
-        ):
-            for node in root.select(sel):
+        # One traversal instead of a separate selector pass per exclusion.
+        skip_tags = {"script", "style", "noscript", "iframe", "svg", "footer"}
+        skip_classes = {
+            "navbox", "vertical-navbox", "sistersitebox", "mw-editsection", "reference",
+            "reflist", "mw-references-wrap", "noprint", "metadata", "hatnote", "portal",
+            "mw-empty-elt", "toc", "mw-jump-link", "shortdescription",
+        }
+        for node in root.find_all(True):
+            if node.decomposed:  # Its parent was already removed.
+                continue
+            if (node.name in skip_tags or node.get("id") == "toc"
+                    or not skip_classes.isdisjoint(node.get("class", ()))):
                 node.decompose()
 
         sections_list: list[str] = []
@@ -789,6 +774,8 @@ class KiwixClient:
             nonlocal current_section
             for child in container.children:
                 if isinstance(child, NavigableString):
+                    if not isinstance(child, Comment) and (text := _clean_ws(str(child))):
+                        blocks.append((current_section, text))
                     continue
                 if not isinstance(child, Tag):
                     continue
@@ -796,7 +783,7 @@ class KiwixClient:
                 classes = set(child.get("class") or [])
 
                 # Modern MediaWiki / Parsoid wraps sections in <section data-mw-section-id=...>
-                if name == "section":
+                if name in {"section", "aside", "details", "figure"}:
                     walk_container(child)
                     continue
 
@@ -834,7 +821,7 @@ class KiwixClient:
                         blocks.append((current_section, txt))
                     continue
 
-                if name == "p":
+                if name in {"p", "summary", "figcaption"}:
                     txt = _clean_ws(child.get_text(" "))
                     if txt:
                         blocks.append((current_section, txt))
@@ -881,26 +868,21 @@ class KiwixClient:
             filtered = [txt for ancestors, txt in blocks if any(needle in h.lower() for h in ancestors)]
             if not filtered:
                 available = ", ".join(sections_list[:25]) or "none"
-                return {
-                    "title": title,
-                    "content": f"Section matching {section!r} not found. Available sections: {available}",
-                    "sections": sections_list,
-                    "truncated": False,
-                }
-            text_parts = [f"# {title}" if title else "", *filtered]
+                text_parts = [f"Section matching {section!r} not found. Available sections: {available}"]
+            else:
+                text_parts = [f"# {title}" if title else "", *filtered]
         else:
             text_parts = [f"# {title}" if title else "", *(txt for _, txt in blocks)]
 
         full_text = "\n\n".join(p for p in text_parts if p).strip()
-        truncated = False
-        if len(full_text) > max_chars:
-            truncated = True
-            cut = full_text[:max_chars].rsplit("\n", 1)[0]
-            if len(cut) < max_chars * 0.7:
-                cut = full_text[:max_chars]
-            full_text = cut.rstrip() + "\n\n...[truncated]"
-            if sections_list:
-                full_text += "\nAvailable sections: " + ", ".join(sections_list[:30])
+        truncated = len(full_text) > max_chars
+        if truncated:
+            suffix = "\n\n...[truncated]"[:max_chars]
+            budget = max_chars - len(suffix)
+            cut = full_text[:budget].rsplit("\n", 1)[0]
+            if len(cut) < budget * 0.7:
+                cut = full_text[:budget]
+            full_text = cut.rstrip() + suffix
 
         return {
             "title": title,

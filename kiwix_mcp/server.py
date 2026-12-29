@@ -71,7 +71,7 @@ def _format_article(article: dict[str, object]) -> str:
     if article.get("section"):
         header.append(f"Filtered section: {article['section']}")
     if article.get("available_sections"):
-        header.append("Available sections: " + ", ".join(article["available_sections"]))
+        header.append("Available sections: " + ", ".join(article["available_sections"])[:500])
     if article.get("truncated"):
         header.append("Truncated: true")
     return "\n".join(header) + "\n\n" + str(article["content"])

@@ -168,3 +168,22 @@ class Offline(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             self.assertEqual(await client.search_wikipedia("x"), [])
         self.assertEqual(len(self.requests), 3)
+
+
+class ArticleFixtures(unittest.TestCase):
+    def test_nested_boilerplate_and_visible_wrappers(self):
+        page = """<article>Lead<!-- ignore --><div class="navbox"><div id="toc">noise</div>
+        <script>hidden</script></div><div id="toc">noise</div>
+        <aside>aside</aside><details><summary>Summary</summary><p>Value</p></details>
+        <figure><figcaption>Caption</figcaption></figure><p>End<sup class="noprint">noise</sup></p>
+        <footer>noise</footer></article>"""
+        self.assertEqual(KiwixClient._extract_article(page)["content"],
+                         "Lead\n\naside\n\nSummary\n\nValue\n\nCaption\n\nEnd")
+
+    def test_strict_budget_including_missing_section_and_marker(self):
+        page = "<h2>" + "Title " * 200 + "</h2><p>" + "X" * 2000 + "</p>"
+        for section in [None, "Title", "missing"]:
+            result = KiwixClient._extract_article(page, section=section, max_chars=500)
+            self.assertTrue(result["truncated"])
+            self.assertLessEqual(len(result["content"]), 500)
+            self.assertTrue(result["content"].endswith("[truncated]"))
