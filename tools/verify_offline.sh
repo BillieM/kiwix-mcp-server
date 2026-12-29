@@ -1,15 +1,25 @@
 #!/bin/sh
 # Build wheels from clean tracked sources. Run outside both trees without pip or a network index.
 set -eu
-mcp=$(cd "$(dirname "$0")/.." && pwd)
-delta=$(cd "${1:?pass the Delta checkout as argument 1}" && pwd)
+source_mcp=$(cd "$(dirname "$0")/.." && pwd)
+source_delta=$(cd "${1:?pass the Delta checkout as argument 1}" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 export UV_OFFLINE=1 UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy
 unset PYTHONPATH KIWIX_BASE_URLS KIWIX_BASE_URL KIWIX_BOOK KIWIX_ARCHIVE_URL
 export KIWIX_DELTA_DB=none
 cd "$scratch"
-mkdir wheels
+mcp=$scratch/mcp
+delta=$scratch/delta
+mkdir wheels "$mcp" "$delta"
+snapshot() {
+    revision=$(git -C "$1" rev-parse --verify --end-of-options "$2^{commit}")
+    echo "Testing $revision" >&2
+    git -C "$1" archive --format=tar --output="$scratch/source.tar" "$revision"
+    tar -xf "$scratch/source.tar" -C "$3"
+}
+snapshot "$source_mcp" "${2:-HEAD}" "$mcp"
+snapshot "$source_delta" "${3:-HEAD}" "$delta"
 uv venv --python "${TEST_PYTHON:-3.12}" env
 py=$scratch/env/bin/python
 UV_PROJECT_ENVIRONMENT="$scratch/env" uv sync --project "$mcp" --python "$py" --locked --no-install-project
@@ -24,4 +34,4 @@ uv pip check --python "$py"
 for project in "$mcp" "$delta"; do
     "$py" -I -m unittest discover -s "$project/tests"
 done
-"$py" -I "$mcp/tools/offline_probe.py"
+"$py" -I "$source_mcp/tools/offline_probe.py"

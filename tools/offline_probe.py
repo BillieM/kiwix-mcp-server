@@ -1,5 +1,6 @@
 """Installed-wheel smoke test and microbenchmark. No live Kiwix endpoint or books."""
 import asyncio
+import inspect
 import json
 import math
 import os
@@ -91,9 +92,15 @@ httpx.AsyncHTTPTransport.handle_async_request = fixture
         assert len(json.loads(await call("list_libraries"))) == 22
         hits = json.loads(await call("search_kiwix", query="telescope"))
         assert [h["origin"] for h in hits] == ["delta", "zim"], hits
+        first_search = (time.perf_counter() - start) * 1000
         for hit, text in zip(hits, ("cabinet seven", "orbits Earth")):
             article = await call("get_kiwix_article", title_or_path=hit["path"])
             assert text in article and "Origin: " + hit["origin"] in article
+        through_article = (time.perf_counter() - start) * 1000
+        if "list_delta_libraries" in tools:
+            assert json.loads(await call("list_delta_libraries")) == [{"library": "local", "documents": 1}]
+        assert json.loads(await call("search_wikipedia", query="orbital"))[0]["library"] == BOOK
+        assert "orbits Earth" in await call("get_wikipedia_article", title_or_path="Orbital")
     finally:
         proc.stdin.close()
         try:
@@ -103,7 +110,7 @@ httpx.AsyncHTTPTransport.handle_async_request = fixture
             await proc.wait()
             raise
     assert proc.returncode == 0
-    return elapsed
+    return elapsed, first_search, through_article
 
 
 async def measure(fn, validate, n=31):
@@ -129,7 +136,8 @@ async def run(tmp):
     assert cli("sync-local", docs, "--ext", ".md")["updated"] == 1
     assert cli("sync-local", docs, "--ext", ".md")["skipped"] == 1
     assert cli("search", "telescope")[0]["title"] == "Observatory"
-    report = {"stdio_init": summary([await stdio(tmp, db) for _ in range(5)])}
+    launches = [await stdio(tmp, db) for _ in range(5)]
+    report = dict(zip(("stdio_init", "through_search", "through_article"), map(summary, zip(*launches))))
     calls = []
 
     async def handle(req):
@@ -170,6 +178,9 @@ async def run(tmp):
                                   path=f"/delta/notes/{i}", content=f"orbit guide marker{i} " * 16,
                                   updated_at="2026-01-01T00:00:00Z")
         report["index_512_ms"] = round(1000 * (time.perf_counter() - start), 2)
+    readonly = "read_only" in inspect.signature(DeltaStore).parameters
+    report["read_only"] = readonly
+    with DeltaStore(db, **({"read_only": True} if readonly else {})) as store:
         backend = Offline()
         overlay = OverlayClient(store, backend)
         local = OverlayClient(store)
@@ -183,6 +194,9 @@ async def run(tmp):
         await timed("full_delta_page", lambda: overlay.search_kiwix("orbit"), lambda r: len(r) == 8)
         report["full_page_backend_calls_including_warmup"] = backend.attempts
         await timed("partial_delta_page", lambda: overlay.search_kiwix("marker321"), lambda r: len(r) == 1)
+        if "backfill_timeout" in inspect.signature(OverlayClient).parameters:
+            bounded = OverlayClient(store, backend, backfill_timeout=.004)
+            await timed("partial_with_4ms_budget", lambda: bounded.search_kiwix("marker321"), lambda r: len(r) == 1)
     report["database_bytes"] = db.stat().st_size
     report["peak_self_rss"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     report["peak_child_rss"] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -190,5 +204,7 @@ async def run(tmp):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Assertions must be enabled for verification")
     with tempfile.TemporaryDirectory() as root:
         print(json.dumps(asyncio.run(run(Path(root))), indent=2))
