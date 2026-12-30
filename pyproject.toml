@@ -1,6 +1,6 @@
 [project]
 name = "kiwix-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Search Kiwix libraries and read articles over MCP"
 readme = "README.md"
 requires-python = ">=3.11"

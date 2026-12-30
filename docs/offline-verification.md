@@ -1,5 +1,7 @@
 # Offline verification and handoff
 
+> Historical first pass. See [source reconciliation and wheel matrix](reconciliation.md) for the recovered commits, revised schema and current results.
+
 ## Source and scope
 
 The MCP source baseline was `1fdde5070f394c5030ea9e6e0a4ec09eb7b22558` and the Delta baseline was `5ab8c7ff1a2856f4628029a365eb75055c3160c5`. These matched the local public-source repositories and their cached upstream refs. The older companion projects with shorter names are independent histories.

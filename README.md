@@ -1,5 +1,7 @@
 # Kiwix MCP Server
 
+**Paired release 0.1.1** · [Download both wheels together](https://github.com/BillieM/kiwix-mcp-server/releases/tag/v0.1.1). For overlay search, install both in a fresh environment and switch them together. Older Delta builds can silently fall back to ZIM-only search. Keep a consistent database backup before opening an older index for writing.
+
 An unofficial [Model Context Protocol](https://modelcontextprotocol.io/) server for searching a Kiwix library and reading selected articles over stdio. It queries your existing Kiwix HTTP server, so the books can stay on a separate machine. With a local Kiwix server and a local MCP client, searches can run offline.
 
 ## Install
