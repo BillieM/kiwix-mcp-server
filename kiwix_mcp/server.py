@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import math
 import os
@@ -81,7 +82,11 @@ def _format_article(article: dict[str, object]) -> str:
     if article.get("section"):
         header.append(f"Filtered section: {article['section']}")
     if article.get("available_sections"):
-        header.append("Available sections: " + ", ".join(article["available_sections"])[:500])
+        sections = article["available_sections"]
+        preview = ", ".join(str(name)[:512] for name in sections[:25])
+        if len(sections) > 25 or len(preview) > 500:
+            preview = preview[:499] + "…"
+        header.append("Available sections: " + preview)
     if article.get("truncated"):
         header.append("Truncated: true")
     return "\n".join(header) + "\n\n" + str(article["content"])
@@ -89,26 +94,42 @@ def _format_article(article: dict[str, object]) -> str:
 
 @mcp.tool()
 async def list_libraries() -> str:
-    """List installed primary ZIMs and libraries on the configured archive when reachable.
+    """List primary ZIMs, reachable archive books and local delta libraries.
 
     Returns:
         JSON list of libraries with book_id, title, content_prefix, and summary/tags.
     """
     books = await _base_client.list_libraries()
-    return json.dumps(
-        [
-            {
-                "book_id": b.book_id,
-                "title": b.title,
-                "content_prefix": b.content_prefix,
-                "summary": b.summary,
-                "tags": b.tags,
-            }
-            for b in books
-        ],
-        ensure_ascii=False,
-        indent=2,
-    )
+    rows = [
+        {
+            "book_id": b.book_id,
+            "title": b.title,
+            "content_prefix": b.content_prefix,
+            "summary": b.summary,
+            "tags": b.tags,
+        }
+        for b in books
+    ]
+    list_delta = getattr(_client, "list_delta_libraries", None)
+    if callable(list_delta):
+        try:
+            libraries = list_delta()
+            if inspect.isawaitable(libraries):
+                libraries = await libraries
+        except sqlite3.Error:
+            libraries = []
+        seen = {b.book_id for b in books}
+        for item in libraries:
+            record = item if isinstance(item, dict) else {"id": item}
+            name = record.get("id") or record.get("book_id")
+            if name and name not in seen:
+                seen.add(name)
+                rows.append({
+                    **record, "book_id": name, "title": record.get("name") or name,
+                    "content_prefix": f"/delta/{name}",
+                    "summary": "Local delta overlay", "tags": "delta", "origin": "delta",
+                })
+    return json.dumps(rows, ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
@@ -144,7 +165,8 @@ async def search_kiwix(query: str, library: str = "all", limit: int = 8) -> str:
     Returns:
         JSON list of matching entries with library, title, path, snippet, origin, and fetched_at.
     """
-    results = await _client.search_kiwix(query=query, library=library, limit=max(1, min(limit, 25)))
+    limit = max(1, min(int(limit), 25))
+    results = await _client.search_kiwix(query=query, library=library, limit=limit)
     return json.dumps(
         [
             {
@@ -175,7 +197,7 @@ async def get_kiwix_article(
         title_or_path: Article title or full /delta/... or /content/<book_id>/... path returned by search_kiwix.
         library: Optional library book_id/alias when passing a plain title (auto-inferred from /delta/... and /content/... paths).
         section: Optional substring to filter to a specific section heading.
-        max_chars: Maximum character length of extracted text (500-50000, default 12000).
+        max_chars: Maximum character length of extracted text (0-50000, default 12000).
 
     Returns:
         Article metadata (including Origin and Fetched provenance) and clean markdown-formatted text.
@@ -200,7 +222,8 @@ async def search_wikipedia(query: str, limit: int = 8) -> str:
     Returns:
         JSON list of matching articles with title, path, snippet, library, origin, and fetched_at.
     """
-    results = await _client.search_wikipedia(query=query, limit=max(1, min(limit, 25)))
+    limit = max(1, min(int(limit), 25))
+    results = await _client.search_wikipedia(query=query, limit=limit)
     return json.dumps(
         [
             {
@@ -230,7 +253,7 @@ async def get_wikipedia_article(
     Args:
         title_or_path: Article title (e.g. "Mount Kilimanjaro") or path returned by search_wikipedia or search_kiwix.
         section: Optional substring to filter to a specific section heading (e.g. "History").
-        max_chars: Maximum character length of extracted article text (500-50000, default 12000).
+        max_chars: Maximum character length of extracted article text (0-50000, default 12000).
         library: Optional library override when passing a plain title (defaults to Wikipedia).
 
     Returns:

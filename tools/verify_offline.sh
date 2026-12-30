@@ -32,6 +32,11 @@ echo "Probe $harness" >&2
 git -C "$source_mcp" show "$harness:tools/offline_probe.py" > "$scratch/probe.py"
 snapshot "$source_mcp" "${2:-HEAD}" "$mcp"
 snapshot "$source_delta" "${3:-HEAD}" "$delta"
+# Older Delta test modules prepend their parent to sys.path. Detach both
+# suites so that even historical tests can only import the installed code.
+mkdir "$scratch/suites"
+cp -R "$mcp/tests" "$scratch/suites/mcp"
+cp -R "$delta/tests" "$scratch/suites/delta"
 # An explicit install must never sync into an existing environment.
 venv=${destination:-$scratch/env}
 mkdir "$venv"
@@ -43,11 +48,11 @@ for project in "$mcp" "$delta"; do
 done
 uv pip install --python "$py" --no-index --no-deps wheels/kiwix_mcp-*.whl
 "$py" -I -c 'from importlib.util import find_spec; assert find_spec("kiwix_delta") is None'
-"$py" -I -m unittest discover -s "$mcp/tests"
+"$py" -I -m unittest discover -s "$scratch/suites/mcp"
 uv pip install --python "$py" --no-index --no-deps wheels/kiwix_delta-*.whl
 uv pip check --python "$py"
-for project in "$mcp" "$delta"; do
-    "$py" -I -m unittest discover -s "$project/tests"
+for project in mcp delta; do
+    "$py" -I -m unittest discover -s "$scratch/suites/$project"
 done
 "$py" -I "$scratch/probe.py"
 if [ -n "$destination" ]; then

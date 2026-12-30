@@ -33,7 +33,7 @@ def summary(samples):
                 p95_ms=round(ordered[math.ceil(.95 * len(samples)) - 1], 4))
 
 
-async def stdio(tmp, db, *, expect_delta=True):
+async def stdio(tmp, db, *, expect_delta=True, combined=None):
     # Intercept the installed process at the HTTP transport. Deny unexpected connects.
     hook = tmp / "sitecustomize.py"
     hook.write_text("""
@@ -90,7 +90,13 @@ httpx.AsyncHTTPTransport.handle_async_request = fixture
         elapsed = (time.perf_counter() - start) * 1000
         tools = {t["name"] for t in (await rpc("tools/list", {}))["tools"]}
         assert {"list_libraries", "search_kiwix", "get_kiwix_article"} <= tools
-        assert len(json.loads(await call("list_libraries"))) == 22
+        libraries = json.loads(await call("list_libraries"))
+        # The audit and reconciled pairs expose the optional index in this list.
+        if combined is None:
+            combined = hasattr(OverlayClient, "list_delta_libraries") and expect_delta
+        assert len(libraries) == 22 + int(combined), libraries
+        if combined:
+            assert libraries[-1]["book_id"] == "local" and libraries[-1]["count"] == 1
         hits = json.loads(await call("search_kiwix", query="telescope"))
         origins = ["delta", "zim"] if expect_delta else ["zim"]
         assert [h["origin"] for h in hits] == origins, hits
@@ -205,6 +211,7 @@ async def run(tmp):
             report[name] = await measure(fn, check)
 
         await timed("fts_common", lambda: local.search_kiwix("orbit"), lambda r: len(r) == 8)
+        await timed("fts_filtered", lambda: local.search_kiwix("orbit", "notes"), lambda r: len(r) == 8)
         await timed("fts_one", lambda: local.search_kiwix("marker321"), lambda r: r[0].title == "Guide 321")
         await timed("lookup", lambda: local.get_kiwix_article("/delta/notes/321"), lambda r: r["title"] == "Guide 321")
         await timed("full_delta_page", lambda: overlay.search_kiwix("orbit"), lambda r: len(r) == 8)

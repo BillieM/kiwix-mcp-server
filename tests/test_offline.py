@@ -228,3 +228,41 @@ class ClientSetup(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("fixture", second.cookies)
             create.assert_called_once_with()
             self.assertTrue(first.is_closed and second.is_closed)
+
+
+class ReconciledDiscovery(unittest.IsolatedAsyncioTestCase):
+    async def test_direct_fallback_does_not_hide_archive_on_next_search(self):
+        calls = []
+
+        async def handle(request):
+            host, path = request.url.host, request.url.path
+            calls.append((host, path))
+            if path.startswith("/catalog"):
+                return httpx.Response(503) if host == "primary" else catalog("mdwiki")
+            if path.startswith("/content"):
+                return httpx.Response(200, html="<main>Readable</main>")
+            return rss("/content/mdwiki/Result")
+
+        client = KiwixClient("http://primary", archive_url="http://archive")
+        client._http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle))
+        self.assertEqual((await client.get_kiwix_article("/content/notes/Guide"))["content"], "Readable")
+        self.assertNotIn(("archive", "/catalog/v2/entries"), calls)
+        self.assertEqual((await client.search_kiwix("Guide", "medical"))[0].title, "Result")
+        self.assertEqual(calls[-1], ("archive", "/search"))
+
+    async def test_archive_direct_path_after_cold_primary_failure(self):
+        for status in (404, 503, None):
+            async def handle(request):
+                if request.url.host == "primary":
+                    if not status:
+                        raise httpx.ConnectError("offline")
+                    return httpx.Response(status)
+                if request.url.path.startswith("/catalog"):
+                    return catalog("guide")
+                return httpx.Response(200, html="<main>Available</main>")
+
+            client = KiwixClient("http://primary", archive_url="http://archive")
+            client._http = lambda: httpx.AsyncClient(transport=httpx.MockTransport(handle))
+            article = await client.get_kiwix_article("/content/guide/Note")
+            self.assertEqual(article["content"], "Available")
+            self.assertEqual(article["url"], "http://archive/content/guide/Note")

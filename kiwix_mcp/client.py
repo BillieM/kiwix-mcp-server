@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import zip_longest
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote, unquote, urlparse, urlsplit
 
 import httpx
 
@@ -142,6 +142,31 @@ def _book_id_from_path(path: str) -> str:
     return ""
 
 
+def _validate_path_text(value: str, *, allow_raw_delims: bool = False) -> None:
+    # Check before URL parsers strip controls or collapse traversal segments.
+    # Raw '?'/'#' are rejected on URL paths and redirect headers, while encoded
+    # delimiters (%23, %3F) inside real article titles (e.g. C#, What?) are allowed.
+    for depth in range(5):
+        bad_pattern = r"[\\\x00-\x1f\x7f-\x9f]" if (depth > 0 or allow_raw_delims) else r"[?#\\\x00-\x1f\x7f-\x9f]"
+        if re.search(bad_pattern, value) or any(
+            part in (".", "..") for part in value.split("/")
+        ):
+            raise ValueError("Unsafe Kiwix path")
+        decoded = unquote(value)
+        if decoded == value:
+            return
+        value = decoded
+    raise ValueError("Too many layers of URL encoding")
+
+
+def _content_path(path: str) -> str:
+    _validate_path_text(path)
+    book = _book_id_from_path(path)
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", book) or ".." in book or not path.startswith(f"/content/{book}/"):
+        raise ValueError("Expected /content/<book_id>/<article>")
+    return path
+
+
 def _clean_ws(text: str) -> str:
     return re.sub(r"[ \t\r\f\v]+", " ", text).strip()
 
@@ -207,7 +232,7 @@ class KiwixClient:
             verify=self._ssl_context,
             base_url=self.base_url,
             timeout=self.timeout,
-            follow_redirects=True,
+            follow_redirects=False,
             headers={"User-Agent": "kiwix-mcp/0.1"},
         )
 
@@ -237,7 +262,33 @@ class KiwixClient:
         try:
             # httpx timeouts are per I/O operation. Also bound a slow stream.
             async with asyncio.timeout(timeout):
-                return await http.get(base + path, params=params, timeout=timeout)
+                if path not in ("/catalog/v2/entries", "/search", "/suggest"):
+                    _content_path(path)
+                response = await http.get(base + path, params=params, timeout=timeout, follow_redirects=False)
+                origin = httpx.URL(base)
+                for hop in range(6):
+                    request = response.next_request
+                    if request is None:
+                        break
+                    if hop == 5:
+                        raise httpx.TooManyRedirects("Too many Kiwix redirects", request=request)
+                    target = request.url
+                    if (target.scheme, target.netloc) != (origin.scheme, origin.netloc) or target.userinfo:
+                        raise ValueError("Cross-origin Kiwix redirect")
+                    # Check the original Location as well as HTTPX's resolved URL.
+                    location = response.headers["location"]
+                    if path.startswith("/content/"):
+                        _validate_path_text(location)
+                        prefix = origin.path.rstrip("/")
+                        if not target.path.startswith(prefix + "/"):
+                            raise ValueError("Redirect outside Kiwix base path")
+                        _content_path(target.path[len(prefix):])
+                    else:
+                        _validate_path_text(location.split("?", 1)[0])
+                        if target.path != response.request.url.path:
+                            raise ValueError("Unexpected Kiwix endpoint redirect")
+                    response = await http.send(request, follow_redirects=False)
+                return response
         except TimeoutError as exc:
             raise httpx.ReadTimeout("Kiwix request exceeded its deadline") from exc
 
@@ -293,6 +344,7 @@ class KiwixClient:
         self,
         client: httpx.AsyncClient | None = None,
         force_refresh: bool = False,
+        *, direct_read: bool = False,
     ) -> list[KiwixBook]:
         if not force_refresh and time.monotonic() < self._refresh_after:
             return self._catalog_copy()
@@ -301,14 +353,18 @@ class KiwixClient:
                 return self._catalog_copy()
             if client is None:
                 async with self._http() as http:
-                    await self._update_catalog(http, force_refresh)
+                    await self._update_catalog(http, force_refresh, direct_read)
             else:
-                await self._update_catalog(client, force_refresh)
+                await self._update_catalog(client, force_refresh, direct_read)
             return self._catalog_copy()
 
-    async def _update_catalog(self, client: httpx.AsyncClient, force: bool) -> None:
+    async def _update_catalog(self, client: httpx.AsyncClient, force: bool, direct_read: bool) -> None:
         # Stage both snapshots. Cancellation must never publish half a refresh.
         primary = await self._refresh(client, self._primary, archive=False, force=force)
+        if direct_read and not primary.books and not self._archive.books:
+            # A cold direct path can still work on the primary. Leave discovery
+            # for the next search, without caching an incomplete snapshot.
+            raise CatalogUnavailable("Primary catalogue unavailable")
         archive = _Snapshot(retry_at=float("inf"))
         if self.archive_url and self.archive_url not in self.base_urls:
             archive = await self._refresh(client, self._archive, archive=True, force=force)
@@ -408,11 +464,12 @@ class KiwixClient:
 
     @staticmethod
     def _pick_wikipedia_book(books: list[KiwixBook]) -> KiwixBook:
-        for prefix in ("wikipedia_en", "wikipedia"):
-            for b in books:
-                if b.book_id.lower().startswith(prefix):
-                    return b
-        raise MissingBook("No Wikipedia book in the Kiwix catalogue")
+        for family in ("wikipedia_en", "wikipedia"):
+            for book in books:
+                name = book.book_id.lower()
+                if name == family or name.startswith(family + "_"):
+                    return book
+        raise MissingBook("No Wikipedia book found in the Kiwix catalog. Specify a library or KIWIX_BOOK.")
 
     async def search_kiwix(self, query: str, library: str = "all", limit: int = 8) -> list[SearchResult]:
         query = query.strip()
@@ -505,7 +562,12 @@ class KiwixClient:
         async with self._http() as http:
             try:
                 book = await self.get_book(http)
-            except (CatalogUnavailable, MissingBook):
+            except CatalogUnavailable:
+                return []
+            except MissingBook:
+                # An archive-only snapshot cannot establish absence on the primary.
+                if self._primary.books:
+                    raise
                 return []
             if self.book_override and self.archive_url:
                 try:
@@ -651,12 +713,18 @@ class KiwixClient:
         if raw.startswith("/delta/") or (raw.lower().startswith(("http://", "https://"))
                                         and urlparse(raw).path.startswith("/delta/")):
             raise LookupError("Local delta document missing or unavailable")
+        is_url_or_path = raw.lower().startswith(("http://", "https://")) or raw.startswith("/")
+        _validate_path_text(title_or_path, allow_raw_delims=not is_url_or_path)
+        if raw.lower().startswith(("http://", "https://")):
+            raw = _content_path(urlsplit(raw).path)
+        elif raw.startswith("/") and not raw.startswith("/A/"):
+            raw = _content_path(raw)
         if not raw:
             raise ValueError("title_or_path must not be empty")
-        max_chars = max(500, min(int(max_chars), 50000))
+        max_chars = max(0, min(int(max_chars), 50000))
 
         async with self._http() as http:
-            path_book_id = _book_id_from_path(urlparse(raw).path if raw.lower().startswith(("http://", "https://")) else raw)
+            path_book_id = _book_id_from_path(raw)
             if path_book_id:
                 book = KiwixBook(book_id=path_book_id, content_prefix=f"/content/{path_book_id}", title=path_book_id)
             elif library and library.strip():
@@ -665,18 +733,37 @@ class KiwixClient:
                 book = await self.get_book(http)
 
             # A pasted path or KIWIX_BOOK override may bypass resolve_book.
+            deferred_archive = False
             if self.archive_url and (path_book_id or self.book_override):
                 try:
-                    await self.list_libraries(http)
+                    await self.list_libraries(http, direct_read=True)
                 except CatalogUnavailable:
-                    pass  # An explicit primary path can work without OPDS.
+                    deferred_archive = True
             archive = book.book_id in self._archive_books
             candidates = self._candidate_paths(raw, book.content_prefix)
             resp: httpx.Response | None = None
             resolved_url = ""
 
             for path in candidates:
-                r = await self._get(http, path, archive=archive)
+                try:
+                    r = await self._get(http, path, archive=archive)
+                except httpx.TransportError:
+                    if not deferred_archive:
+                        raise
+                    r = None
+                if deferred_archive and (r is None or r.status_code == 404 or r.is_server_error):
+                    # Primary content failed too. Only retry on an archive
+                    # that advertises this specific book.
+                    deferred_archive = False
+                    try:
+                        await self.list_libraries(http)
+                    except CatalogUnavailable:
+                        pass
+                    if book.book_id in self._archive_books:
+                        archive = True
+                        r = await self._get(http, path, archive=True)
+                    elif r is None:
+                        raise CatalogUnavailable("No reachable source for this article")
                 if r.status_code == 200 and "text/html" in r.headers.get("content-type", "").lower():
                     resp = r
                     resolved_url = str(r.url)
@@ -725,12 +812,13 @@ class KiwixClient:
 
     @staticmethod
     def _candidate_paths(raw: str, content_prefix: str) -> list[str]:
+        is_url_or_path = raw.lower().startswith(("http://", "https://")) or raw.startswith("/") or raw.startswith("A/")
+        _validate_path_text(raw, allow_raw_delims=not is_url_or_path)
         if raw.lower().startswith(("http://", "https://")):
-            p = urlparse(raw).path
-            if p:
-                return [p]
-        if raw.startswith("/content/"):
-            return [raw]
+            return [_content_path(urlsplit(raw).path)]
+        if raw.startswith("/") and not raw.startswith("/A/"):
+            return [_content_path(raw)]
+        _content_path(content_prefix + "/")
         stripped = raw.lstrip("/")
         if stripped.startswith("A/"):
             return [f"{content_prefix}/{stripped}", f"{content_prefix}/{stripped[2:]}"]
@@ -760,7 +848,7 @@ class KiwixClient:
         )
 
         # One traversal instead of a separate selector pass per exclusion.
-        skip_tags = {"script", "style", "noscript", "iframe", "svg", "footer"}
+        skip_tags = {"script", "style", "noscript", "iframe", "svg", "footer", "nav", "template"}
         skip_classes = {
             "navbox", "vertical-navbox", "sistersitebox", "mw-editsection", "reference",
             "reflist", "mw-references-wrap", "noprint", "metadata", "hatnote", "portal",
@@ -769,7 +857,7 @@ class KiwixClient:
         for node in root.find_all(True):
             if node.decomposed:  # Its parent was already removed.
                 continue
-            if (node.name in skip_tags or node.get("id") == "toc"
+            if (node.name in skip_tags or node.has_attr("hidden") or node.get("id") == "toc"
                     or not skip_classes.isdisjoint(node.get("class", ()))):
                 node.decompose()
 
@@ -822,21 +910,7 @@ class KiwixClient:
                 name = child.name.lower()
                 classes = set(child.get("class") or [])
 
-                # Modern MediaWiki / Parsoid wraps sections in <section data-mw-section-id=...>
-                if name in {"section", "aside", "details", "figure"}:
-                    walk_container(child)
-                    continue
-
-                # Skip empty/hidden utility divs, descend into wrapper divs
-                if name in {"div", "main", "article"}:
-                    if "infobox" in classes or "wikitable" in classes:
-                        t = child.find("table")
-                        if t:
-                            txt = format_infobox(t) if "infobox" in classes else format_table(t)
-                            if txt:
-                                blocks.append((current_section, txt))
-                        continue
-                    walk_container(child)
+                if name in {"h1", "head"}:
                     continue
 
                 if name in {"h2", "h3", "h4", "h5", "h6"}:
@@ -853,7 +927,7 @@ class KiwixClient:
                     continue
 
                 if name == "table":
-                    if "infobox" in classes or any("infobox" in c for c in classes):
+                    if any("infobox" in c for c in classes) or child.find_parent(class_="infobox"):
                         txt = format_infobox(child)
                     else:
                         txt = format_table(child)
@@ -895,11 +969,12 @@ class KiwixClient:
                         blocks.append((current_section, f"```\n{txt}\n```"))
                     continue
 
+                start = len(blocks)
+                walk_container(child)
                 if name == "blockquote":
-                    txt = _clean_ws(child.get_text(" "))
-                    if txt:
-                        blocks.append((current_section, f"> {txt}"))
-                    continue
+                    for index in range(start, len(blocks)):
+                        ancestors, text = blocks[index]
+                        blocks[index] = (ancestors, "> " + text.replace("\n", "\n> "))
 
         walk_container(root)
 
